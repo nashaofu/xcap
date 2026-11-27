@@ -145,7 +145,7 @@ fn main() {
 
 -   Screen Record with Options (macOS / Windows)
 
-Both recorder constructors return an `xcap::FrameReceiver`. Use that type
+Recorder constructors return an `xcap::FrameReceiver`. Use that type
 in explicit annotations instead of `std::sync::mpsc::Receiver<xcap::Frame>`.
 The receiver supports `recv`, `recv_timeout`, `try_recv`, `iter`, and `try_iter`.
 On macOS and Windows the queue defaults to one frame, replaces its oldest frame
@@ -172,6 +172,12 @@ units, and controls the cursor and own-window exclusion. Every `Frame` carries a
 `timestamp` measured from when the recorder was created. `OutputSize::Logical`
 asks ScreenCaptureKit to deliver frames at the region's point size instead of
 its Retina pixel size; DXGI ignores it, so keep a CPU downscale as a fallback.
+
+Explicit caps range from 1 to 360 fps, and a zero cap is clamped to 1 fps.
+Use `monitor.video_recorder_with_native_fps(options)` to request the backend's
+own capture cadence. To measure delivered frames on a high-refresh display,
+run `cargo run --example monitor_record_options -- --native-fps --seconds 10`
+while the capture region has continuous motion.
 
 ```rust
 use std::time::{Duration, Instant};

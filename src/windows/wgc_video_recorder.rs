@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::{
     Foundation::TypedEventHandler,
@@ -138,6 +138,7 @@ impl ImplVideoRecorder {
     pub fn new(
         h_monitor: HMONITOR,
         options: VideoRecorderOptions,
+        fps_cap: Option<u32>,
     ) -> XCapResult<(Self, crate::FrameReceiver)> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item = unsafe { interop.CreateForMonitor::<GraphicsCaptureItem>(h_monitor)? };
@@ -147,7 +148,7 @@ impl ImplVideoRecorder {
                 .channel_capacity
                 .map(|c| c.clamp(1, 16))
                 .unwrap_or(1),
-            Duration::from_secs_f64(1.0 / options.fps.clamp(1, 60) as f64),
+            fps_cap,
             options.buffer_pool.clone(),
         );
 

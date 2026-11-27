@@ -117,8 +117,31 @@ impl Monitor {
         &self,
         options: VideoRecorderOptions,
     ) -> XCapResult<(VideoRecorder, FrameReceiver)> {
-        let (impl_video_recorder, receiver) = self.impl_monitor.video_recorder(options)?;
+        let fps_cap = options.frame_rate_cap();
+        self.video_recorder_with_frame_rate(options, Some(fps_cap))
+    }
 
+    /// Create a video recorder without an xcap frame-rate cap.
+    ///
+    /// This overrides `options.fps`. On macOS, ScreenCaptureKit uses its
+    /// maximum supported frame rate. On Windows, DXGI or WGC determines when
+    /// frames arrive. Actual delivery depends on screen updates and how fast
+    /// frames can be captured and consumed.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub fn video_recorder_with_native_fps(
+        &self,
+        options: VideoRecorderOptions,
+    ) -> XCapResult<(VideoRecorder, FrameReceiver)> {
+        self.video_recorder_with_frame_rate(options, None)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn video_recorder_with_frame_rate(
+        &self,
+        options: VideoRecorderOptions,
+        fps_cap: Option<u32>,
+    ) -> XCapResult<(VideoRecorder, FrameReceiver)> {
+        let (impl_video_recorder, receiver) = self.impl_monitor.video_recorder(options, fps_cap)?;
         Ok((VideoRecorder::new(impl_video_recorder), receiver))
     }
 }

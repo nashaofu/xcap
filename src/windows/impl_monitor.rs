@@ -290,8 +290,9 @@ impl ImplMonitor {
     pub fn video_recorder(
         &self,
         options: VideoRecorderOptions,
+        fps_cap: Option<u32>,
     ) -> XCapResult<(ImplVideoRecorder, crate::FrameReceiver)> {
-        ImplVideoRecorder::new(self.h_monitor, options)
+        ImplVideoRecorder::new(self.h_monitor, options, fps_cap)
     }
 }
 

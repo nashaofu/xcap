@@ -3,6 +3,7 @@
 //! ```sh
 //! cargo run --example monitor_record_options -- --fps 10 --width 800 --height 600
 //! cargo run --example monitor_record_options -- --full --seconds 5 --cursor off
+//! cargo run --example monitor_record_options -- --native-fps --seconds 10
 //! cargo run --example monitor_record_options -- --help
 //! ```
 //!
@@ -36,14 +37,15 @@ mod app {
             mpsc::RecvTimeoutError,
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
     use xcap::{CaptureRegion, Monitor, OutputSize, VideoRecorderOptions, image::RgbaImage};
 
     const USAGE: &str = "\
 Usage: cargo run --example monitor_record_options -- [OPTIONS]
 
-  --fps <1..60>              Frame-rate cap (default 20)
+  --fps <1..=360>            Frame-rate cap (default 20, zero clamps to 1)
+  --native-fps               Use the backend's cadence (overrides --fps)
   --x <px> --y <px>          Region origin in monitor units (default: centered)
   --width <px> --height <px> Region size in monitor units (default 640x400)
   --full                     Record the whole monitor (no region)
@@ -60,6 +62,7 @@ Usage: cargo run --example monitor_record_options -- [OPTIONS]
     #[derive(Debug)]
     struct Args {
         fps: u32,
+        native_fps: bool,
         x: Option<u32>,
         y: Option<u32>,
         width: u32,
@@ -76,6 +79,7 @@ Usage: cargo run --example monitor_record_options -- [OPTIONS]
         fn default() -> Self {
             Self {
                 fps: 20,
+                native_fps: false,
                 x: None,
                 y: None,
                 width: 640,
@@ -128,6 +132,7 @@ Usage: cargo run --example monitor_record_options -- [OPTIONS]
                     std::process::exit(0);
                 }
                 "--fps" => args.fps = number(&mut iter, &flag)?,
+                "--native-fps" => args.native_fps = true,
                 "--x" => args.x = Some(number(&mut iter, &flag)?),
                 "--y" => args.y = Some(number(&mut iter, &flag)?),
                 "--width" => args.width = number(&mut iter, &flag)?,
@@ -190,13 +195,17 @@ Usage: cargo run --example monitor_record_options -- [OPTIONS]
             options = options.region(region);
         }
 
+        let frame_rate = if args.native_fps {
+            "native fps".to_owned()
+        } else {
+            format!("fps <= {}", options.fps)
+        };
         println!(
-            "monitor '{}' ({}x{} in monitor units, scale factor {}x), fps <= {}, region {:?}, cursor {}, exclude own windows {}, output size {:?}, {}s",
+            "monitor '{}' ({}x{} in monitor units, scale factor {}x), {frame_rate}, region {:?}, cursor {}, exclude own windows {}, output size {:?}, {}s",
             monitor.friendly_name()?,
             monitor_width,
             monitor_height,
             monitor.scale_factor()?,
-            options.fps,
             options.region,
             options.captures_cursor,
             options.excludes_own_windows,
@@ -204,15 +213,19 @@ Usage: cargo run --example monitor_record_options -- [OPTIONS]
             args.seconds
         );
 
-        let (recorder, frames) = monitor.video_recorder_with_options(options)?;
+        let (recorder, frames) = if args.native_fps {
+            monitor.video_recorder_with_native_fps(options)?
+        } else {
+            monitor.video_recorder_with_options(options)?
+        };
 
         let done = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::clone(&done);
         let out = args.out.clone();
         let worker = thread::spawn(move || {
             let mut count = 0u32;
-            let mut first: Option<Duration> = None;
-            let mut last: Option<Duration> = None;
+            let mut first = None;
+            let mut last = None;
             let mut size = (0u32, 0u32);
 
             while !worker_done.load(Ordering::Acquire) {
@@ -220,8 +233,9 @@ Usage: cargo run --example monitor_record_options -- [OPTIONS]
                     Ok(frame) => {
                         count += 1;
                         size = (frame.width, frame.height);
-                        first.get_or_insert(frame.timestamp);
-                        last = Some(frame.timestamp);
+                        let received_at = Instant::now();
+                        first.get_or_insert(received_at);
+                        last = Some(received_at);
                         if count <= 3 || count.is_multiple_of(30) {
                             println!(
                                 "frame {count:>3}: {}x{}, timestamp {:?}",
@@ -266,7 +280,7 @@ Usage: cargo run --example monitor_record_options -- [OPTIONS]
             count.saturating_sub(1) as f64 / span.as_secs_f64()
         };
         println!(
-            "done: {count} frames, {}x{}, span {span:?}, measured {measured_fps:.1} fps",
+            "done: {count} frames, {}x{}, span {span:?}, delivered {measured_fps:.1} fps",
             size.0, size.1
         );
 
