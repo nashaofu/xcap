@@ -27,7 +27,7 @@ mod platform;
 pub use image;
 
 pub use error::{XCapError, XCapResult};
-pub use hdr_image::HdrImage;
+pub use hdr_image::{HdrCapture, HdrImage};
 pub use monitor::Monitor;
 pub use window::Window;
 

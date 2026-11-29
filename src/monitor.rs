@@ -109,6 +109,11 @@ impl Monitor {
         self.impl_monitor.capture_image_hdr()
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn capture_image_hdr_with_preview(&self) -> XCapResult<crate::HdrCapture> {
+        self.impl_monitor.capture_image_hdr_with_preview()
+    }
+
     pub fn video_recorder(&self) -> XCapResult<(VideoRecorder, Receiver<Frame>)> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {

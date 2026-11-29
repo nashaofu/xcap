@@ -22,6 +22,15 @@ pub struct HdrImage {
     sdr_white_nits: f32,
 }
 
+/// An HDR frame and its SDR RGBA/BGRA previews, produced in one pixel pass.
+#[derive(Debug)]
+pub struct HdrCapture {
+    pub hdr: HdrImage,
+    pub rgba: RgbaImage,
+    pub bgra: RgbaImage,
+    pub has_highlights: bool,
+}
+
 impl HdrImage {
     /// Build a frame from raw half-float samples (RGB, little-endian, six
     /// bytes per pixel) and the luminance of `1.0` in nits.
@@ -220,7 +229,7 @@ fn checked_white(nits: f32) -> XCapResult<f32> {
     }
 }
 
-fn srgb_encode_table() -> &'static [u8; 4096] {
+pub(crate) fn srgb_encode_table() -> &'static [u8; 4096] {
     static TABLE: OnceLock<[u8; 4096]> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut table = [0u8; 4096];
