@@ -259,26 +259,35 @@ unsafe extern "C" fn on_buffer_recorder(
     // The `Arc<RecorderShared>` outlives any callback because `RecorderShared::drop`
     // calls `OH_AVScreenCapture_Release` (which waits for in-flight callbacks)
     // before the allocation is freed.
-    let shared = &*(user_data as *const RecorderShared);
+    let shared = unsafe { &*(user_data as *const RecorderShared) };
 
     // Skip if the caller has not started (or has paused) frame delivery.
     if !shared.frame_running.load(Ordering::Acquire) {
         return;
     }
 
-    let addr = ffi::OH_AVBuffer_GetAddr(buffer);
+    let addr = unsafe { ffi::OH_AVBuffer_GetAddr(buffer) };
     if addr.is_null() {
         return;
     }
 
-    let capacity = ffi::OH_AVBuffer_GetCapacity(buffer);
+    let capacity = unsafe { ffi::OH_AVBuffer_GetCapacity(buffer) };
     if capacity <= 0 {
         return;
     }
 
+    let expected_len = (shared.width as usize)
+        .saturating_mul(shared.height as usize)
+        .saturating_mul(4);
+    let copy_len = if expected_len > 0 && (capacity as usize) >= expected_len {
+        expected_len
+    } else {
+        capacity as usize
+    };
+
     // SAFETY: `addr` points to `capacity` valid, CPU-accessible bytes for the
     // duration of this callback invocation.
-    let data = std::slice::from_raw_parts(addr, capacity as usize).to_vec();
+    let data = unsafe { std::slice::from_raw_parts(addr, copy_len) }.to_vec();
     let frame = Frame::new(shared.width, shared.height, data);
 
     if let Err(e) = shared.tx.try_send(frame) {

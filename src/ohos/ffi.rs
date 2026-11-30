@@ -430,13 +430,6 @@ unsafe extern "C" {
         display_info: *mut NativeDisplayManager_DisplayInfo,
     );
 
-    /// Obtain the on-screen position (top-left corner) of a display.
-    pub fn OH_NativeDisplayManager_GetDisplayPosition(
-        display_id: u64,
-        x: *mut i32,
-        y: *mut i32,
-    ) -> NativeDisplayManager_ErrorCode;
-
     /// Capture a single-frame screenshot of the specified display as a PixelMap.
     ///
     /// Requires `ohos.permission.CUSTOM_SCREEN_CAPTURE`. Since API 14.

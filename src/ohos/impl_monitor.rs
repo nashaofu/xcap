@@ -73,6 +73,16 @@ impl ImplMonitor {
             )));
         }
 
+        struct DisplaysGuard(*mut ffi::NativeDisplayManager_DisplaysInfo);
+        impl Drop for DisplaysGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { ffi::OH_NativeDisplayManager_DestroyAllDisplays(self.0) };
+                }
+            }
+        }
+        let _displays_guard = DisplaysGuard(all_displays);
+
         let mut monitors = Vec::new();
 
         // SAFETY: `all_displays` is a valid pointer returned by the NDK.
@@ -88,24 +98,15 @@ impl ImplMonitor {
                     continue;
                 }
 
-                let mut x: i32 = 0;
-                let mut y: i32 = 0;
-                let position_err =
-                    ffi::OH_NativeDisplayManager_GetDisplayPosition(info.id as u64, &mut x, &mut y);
-                if position_err != ffi::NativeDisplayManager_ErrorCode::Ok {
-                    log::warn!(
-                        "OH_NativeDisplayManager_GetDisplayPosition failed for display {}: {:?}",
-                        info.id,
-                        position_err
-                    );
-                    x = 0;
-                    y = 0;
-                }
+                let (x, y) = query_display_position(info.id as u64);
 
-                monitors.push(ImplMonitor::from_raw(info, info.id == primary_id, x, y));
+                let is_primary = match primary_id {
+                    Some(pid) => info.id == pid,
+                    None => len == 1 || info.id == 0,
+                };
+
+                monitors.push(ImplMonitor::from_raw(info, is_primary, x, y));
             }
-
-            ffi::OH_NativeDisplayManager_DestroyAllDisplays(all_displays);
         }
 
         Ok(monitors)
@@ -142,11 +143,11 @@ impl ImplMonitor {
     }
 
     pub fn width(&self) -> XCapResult<u32> {
-        Ok(self.width as u32)
+        Ok(self.width.max(0) as u32)
     }
 
     pub fn height(&self) -> XCapResult<u32> {
-        Ok(self.height as u32)
+        Ok(self.height.max(0) as u32)
     }
 
     /// Clockwise rotation in degrees (0, 90, 180, 270).
@@ -183,8 +184,8 @@ impl ImplMonitor {
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
         capture_screen(
             self.display_id as u64,
-            self.width as u32,
-            self.height as u32,
+            self.width.max(0) as u32,
+            self.height.max(0) as u32,
         )
     }
 
@@ -192,7 +193,9 @@ impl ImplMonitor {
     ///
     /// `x`, `y` are relative to the monitor's top-left corner.
     pub fn capture_region(&self, x: u32, y: u32, width: u32, height: u32) -> XCapResult<RgbaImage> {
-        if x + width > self.width as u32 || y + height > self.height as u32 {
+        let mon_w = self.width.max(0) as u32;
+        let mon_h = self.height.max(0) as u32;
+        if x.saturating_add(width) > mon_w || y.saturating_add(height) > mon_h {
             return Err(XCapError::InvalidCaptureRegion(format!(
                 "Region ({x}, {y}, {width}, {height}) exceeds monitor bounds ({}x{})",
                 self.width, self.height
@@ -206,27 +209,77 @@ impl ImplMonitor {
     pub fn video_recorder(&self) -> XCapResult<(ImplVideoRecorder, Receiver<Frame>)> {
         ImplVideoRecorder::new(
             self.display_id as u64,
-            self.width as u32,
-            self.height as u32,
+            self.width.max(0) as u32,
+            self.height.max(0) as u32,
         )
     }
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
 
-/// Query the ID of the primary display, or 0 if the call fails.
+/// Dynamically resolve `OH_NativeDisplayManager_GetDisplayPosition` (API 20+)
+/// so binaries remain loadable on API 14–19 devices.
+fn query_display_position(display_id: u64) -> (i32, i32) {
+    use core::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
+
+    type GetDisplayPositionFn = unsafe extern "C" fn(
+        display_id: u64,
+        x: *mut i32,
+        y: *mut i32,
+    ) -> ffi::NativeDisplayManager_ErrorCode;
+
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    static GET_POS_FN: OnceLock<Option<usize>> = OnceLock::new();
+    let fn_ptr = *GET_POS_FN.get_or_init(|| {
+        let sym = unsafe {
+            dlsym(
+                core::ptr::null_mut(),
+                c"OH_NativeDisplayManager_GetDisplayPosition".as_ptr(),
+            )
+        };
+        if sym.is_null() {
+            None
+        } else {
+            Some(sym as usize)
+        }
+    });
+
+    let Some(ptr) = fn_ptr else {
+        return (0, 0);
+    };
+
+    let get_pos: GetDisplayPositionFn = unsafe { core::mem::transmute(ptr) };
+    let mut x: i32 = 0;
+    let mut y: i32 = 0;
+    let position_err = unsafe { get_pos(display_id, &mut x, &mut y) };
+    if position_err != ffi::NativeDisplayManager_ErrorCode::Ok {
+        log::warn!(
+            "OH_NativeDisplayManager_GetDisplayPosition failed for display {}: {:?}",
+            display_id,
+            position_err
+        );
+        return (0, 0);
+    }
+    (x, y)
+}
+
+/// Query the ID of the primary display, or `None` if the call fails.
 ///
 /// # Safety
 /// Calls into the OHOS NDK; must only be called on a valid runtime.
-unsafe fn query_primary_id() -> u32 {
+unsafe fn query_primary_id() -> Option<u32> {
     let mut primary_info: *mut ffi::NativeDisplayManager_DisplayInfo = core::ptr::null_mut();
-    let err = ffi::OH_NativeDisplayManager_CreatePrimaryDisplay(&mut primary_info);
+    let err = unsafe { ffi::OH_NativeDisplayManager_CreatePrimaryDisplay(&mut primary_info) };
 
     if err == ffi::NativeDisplayManager_ErrorCode::Ok && !primary_info.is_null() {
-        let id = (*primary_info).id;
-        ffi::OH_NativeDisplayManager_DestroyDisplay(primary_info);
-        id
+        let id = unsafe { (*primary_info).id };
+        unsafe { ffi::OH_NativeDisplayManager_DestroyDisplay(primary_info) };
+        Some(id)
     } else {
-        0
+        None
     }
 }

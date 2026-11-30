@@ -14,14 +14,33 @@ fn ensure_image_info_query(result: i32, query_name: &str) -> XCapResult<()> {
     Err(XCapError::new(format!("{query_name} failed: {result}",)))
 }
 
+const DISPLAY_MANAGER_ERROR_SYSTEM_ABNORMAL: i32 = 1400003;
+const CAPTURE_RETRY_COUNT: usize = 3;
+const CAPTURE_RETRY_DELAY_MS: u64 = 30;
+
 /// Capture one RGBA frame from `display_id`.
 ///
 /// `width` and `height` are kept for API compatibility with other platforms.
 pub fn capture_screen(display_id: u64, _width: u32, _height: u32) -> XCapResult<RgbaImage> {
     let mut pixelmap: *mut ffi::OH_PixelmapNative = std::ptr::null_mut();
-    let rc = unsafe {
-        ffi::OH_NativeDisplayManager_CaptureScreenPixelmap(display_id as u32, &mut pixelmap)
-    };
+    let mut rc = 0;
+
+    for attempt in 0..CAPTURE_RETRY_COUNT {
+        pixelmap = std::ptr::null_mut();
+        rc = unsafe {
+            ffi::OH_NativeDisplayManager_CaptureScreenPixelmap(display_id as u32, &mut pixelmap)
+        };
+
+        if rc == 0 && !pixelmap.is_null() {
+            break;
+        }
+
+        if rc != DISPLAY_MANAGER_ERROR_SYSTEM_ABNORMAL || attempt + 1 == CAPTURE_RETRY_COUNT {
+            break;
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(CAPTURE_RETRY_DELAY_MS));
+    }
 
     if rc != 0 {
         return Err(XCapError::new(format!(
@@ -99,6 +118,17 @@ pub fn capture_screen(display_id: u64, _width: u32, _height: u32) -> XCapResult<
         )));
     }
 
+    let is_bgra = match pixel_format {
+        ffi::PIXEL_FORMAT_RGBA_8888 => false,
+        ffi::PIXEL_FORMAT_BGRA_8888 => true,
+        other => {
+            return Err(XCapError::new(format!(
+                "unsupported pixelmap pixel format: {}",
+                other
+            )));
+        }
+    };
+
     let stride = row_stride as usize;
     let bytes_per_row = width as usize * 4;
     if stride < bytes_per_row {
@@ -108,6 +138,7 @@ pub fn capture_screen(display_id: u64, _width: u32, _height: u32) -> XCapResult<
         )));
     }
 
+    let packed_bytes = bytes_per_row * height as usize;
     let total_bytes = stride * height as usize;
     let mut buf = vec![0u8; total_bytes];
     let mut buf_size = total_bytes;
@@ -120,10 +151,22 @@ pub fn capture_screen(display_id: u64, _width: u32, _height: u32) -> XCapResult<
         )));
     }
 
-    let is_bgra = pixel_format == ffi::PIXEL_FORMAT_BGRA_8888;
-    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+    // OH_PixelmapNative_ReadPixels may output tightly packed rows (width * 4)
+    // or row_stride-aligned rows depending on the OHOS ImageKit implementation.
+    let actual_stride = if buf_size == packed_bytes {
+        bytes_per_row
+    } else if buf_size >= stride * (height as usize - 1) + bytes_per_row && buf_size <= total_bytes {
+        stride
+    } else {
+        return Err(XCapError::new(format!(
+            "unexpected pixelmap buffer size: read={}, width={}, height={}, row_stride={}",
+            buf_size, width, height, row_stride
+        )));
+    };
+
+    let mut pixels = Vec::with_capacity(packed_bytes);
     for row in 0..height as usize {
-        let src_start = row * stride;
+        let src_start = row * actual_stride;
         let src_row = &buf[src_start..src_start + bytes_per_row];
         if is_bgra {
             for chunk in src_row.chunks_exact(4) {
