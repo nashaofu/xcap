@@ -44,14 +44,14 @@ pub enum OutputSize {
 /// allocations and zero-initialization on every frame.
 #[derive(Clone, Debug)]
 pub struct FrameBufferPool {
-    buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+    buffers: Arc<Mutex<(Vec<Vec<u8>>, Option<usize>)>>,
     max_buffers: usize,
 }
 
 impl FrameBufferPool {
     pub fn new(max_buffers: usize) -> Self {
         Self {
-            buffers: Arc::new(Mutex::new(Vec::with_capacity(max_buffers))),
+            buffers: Arc::new(Mutex::new((Vec::with_capacity(max_buffers), None))),
             max_buffers,
         }
     }
@@ -60,26 +60,41 @@ impl FrameBufferPool {
     /// allocate a fresh `Vec::with_capacity(len)`.
     pub fn take(&self, len: usize) -> Vec<u8> {
         let mut guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+        guard.1 = Some(len);
         if let Some(index) = guard
+            .0
             .iter()
             .position(|buf| buf.capacity() >= len && buf.capacity() <= len.saturating_mul(2))
         {
-            return guard.swap_remove(index);
+            return guard.0.swap_remove(index);
         }
         drop(guard);
         Vec::with_capacity(len)
     }
 
-    /// Return a consumed buffer to the pool if space remains.
+    /// Return a consumed buffer to the pool, evicting an older buffer if full.
     pub fn recycle(&self, mut buf: Vec<u8>) {
         if self.max_buffers == 0 || buf.capacity() == 0 {
             return;
         }
         let mut guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() < self.max_buffers {
-            buf.clear();
-            guard.push(buf);
+        if guard.0.len() == self.max_buffers {
+            let wanted = guard.1;
+            let suitable = |capacity: usize| {
+                wanted.is_some_and(|len| capacity >= len && capacity <= len.saturating_mul(2))
+            };
+            if !suitable(buf.capacity()) && guard.0.iter().any(|idle| suitable(idle.capacity())) {
+                return;
+            }
+            let index = guard
+                .0
+                .iter()
+                .position(|idle| !suitable(idle.capacity()))
+                .unwrap_or(0);
+            guard.0.remove(index);
         }
+        buf.clear();
+        guard.0.push(buf);
     }
 }
 
@@ -103,10 +118,11 @@ pub struct VideoRecorderOptions {
     /// as a fallback on every platform.
     pub output_size: OutputSize,
     /// Channel capacity, clamped to 1..=16 when set. Supported on macOS and Windows.
-    /// Queued or in-flight frames can be delivered after stop; create a new
-    /// recorder and receiver when a fresh stream is required.
+    /// When full, the oldest queued frame is replaced by the newest.
+    /// The default capacity is one frame.
+    /// Stopping clears queued frames.
     pub channel_capacity: Option<usize>,
-    /// Buffer reuse on macOS. Windows currently ignores this setting.
+    /// Buffer reuse on macOS and Windows.
     pub buffer_pool: Option<FrameBufferPool>,
 }
 
@@ -152,20 +168,246 @@ impl VideoRecorderOptions {
         self
     }
     /// Set the channel capacity, clamped to 1..=16. Supported on macOS and
-    /// Windows (DXGI and WGC). The default is a zero-capacity channel.
-    /// Queued frames remain readable after stop and across subsequent starts.
-    /// A send already in progress may also complete after stop; create a new
-    /// recorder and receiver when a fresh stream without old frames is required.
+    /// Windows (DXGI and WGC). The default capacity is one frame.
+    /// Stopping clears queued frames; full queues replace the oldest frame.
     pub fn channel_capacity(mut self, capacity: usize) -> Self {
         self.channel_capacity = Some(capacity.clamp(1, 16));
         self
     }
 
-    /// Reuse buffers on macOS. Windows currently ignores this setting.
+    /// Reuse buffers on macOS and Windows.
     /// Recycle `frame.raw` after consuming each frame to enable reuse.
     pub fn buffer_pool(mut self, pool: FrameBufferPool) -> Self {
         self.buffer_pool = Some(pool);
         self
+    }
+}
+
+/// Receiver for video frames. A full queue discards its oldest frame.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub type FrameReceiver = std::sync::mpsc::Receiver<Frame>;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug)]
+pub struct FrameReceiver {
+    shared: Arc<FrameQueue>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug)]
+struct FrameQueue {
+    state: Mutex<FrameQueueState>,
+    changed: Condvar,
+    capacity: usize,
+    interval: Duration,
+    pool: Option<FrameBufferPool>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Default)]
+struct FrameQueueState {
+    frames: std::collections::VecDeque<Frame>,
+    generation: u64,
+    running: bool,
+    receiver_alive: bool,
+    closed: bool,
+    last_received: Option<std::time::Instant>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl FrameReceiver {
+    pub fn recv(&self) -> Result<Frame, std::sync::mpsc::RecvError> {
+        self.receive(None).map_err(|_| std::sync::mpsc::RecvError)
+    }
+
+    pub fn try_recv(&self) -> Result<Frame, std::sync::mpsc::TryRecvError> {
+        self.recv_timeout(Duration::ZERO)
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => std::sync::mpsc::TryRecvError::Empty,
+                std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                    std::sync::mpsc::TryRecvError::Disconnected
+                }
+            })
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Frame, std::sync::mpsc::RecvTimeoutError> {
+        self.receive(std::time::Instant::now().checked_add(timeout))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Frame> + '_ {
+        std::iter::from_fn(|| self.recv().ok())
+    }
+
+    pub fn try_iter(&self) -> impl Iterator<Item = Frame> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
+
+    fn receive(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Frame, std::sync::mpsc::RecvTimeoutError> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = std::time::Instant::now();
+            let until_frame = if state.frames.is_empty() {
+                None
+            } else {
+                let wait = state.last_received.map_or(Duration::ZERO, |last| {
+                    self.shared
+                        .interval
+                        .saturating_sub(now.duration_since(last))
+                });
+                if wait.is_zero() {
+                    state.last_received = Some(now);
+                    return Ok(state.frames.pop_front().unwrap());
+                }
+                Some(wait)
+            };
+            if state.closed && state.frames.is_empty() {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let remaining = deadline.map(|d| d.saturating_duration_since(now));
+            if remaining == Some(Duration::ZERO) {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let wait = match (remaining, until_frame) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            state = if let Some(wait) = wait {
+                self.shared
+                    .changed
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                self.shared
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner())
+            };
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for FrameReceiver {
+    fn drop(&mut self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.receiver_alive = false;
+        state.frames.clear();
+        self.shared.changed.notify_all();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug)]
+pub(crate) struct DeliveryGate {
+    shared: Arc<FrameQueue>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl DeliveryGate {
+    pub fn new(
+        capacity: usize,
+        interval: Duration,
+        pool: Option<FrameBufferPool>,
+    ) -> (Arc<Self>, FrameReceiver) {
+        let shared = Arc::new(FrameQueue {
+            state: Mutex::new(FrameQueueState {
+                receiver_alive: true,
+                ..Default::default()
+            }),
+            changed: Condvar::new(),
+            capacity,
+            interval,
+            pool,
+        });
+        (
+            Arc::new(Self {
+                shared: shared.clone(),
+            }),
+            FrameReceiver { shared },
+        )
+    }
+    pub fn start(&self) -> u64 {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.running = true;
+        state.last_received = None;
+        self.shared.changed.notify_all();
+        state.generation
+    }
+    pub fn stop(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+        while let Some(frame) = state.frames.pop_front() {
+            if let Some(pool) = &self.shared.pool {
+                pool.recycle(frame.raw);
+            }
+        }
+    }
+    #[cfg(all(target_os = "windows", not(feature = "wgc")))]
+    pub fn wait_for_generation(&self) -> Option<u64> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self
+            .shared
+            .changed
+            .wait_while(state, |s| !s.running && !s.closed && s.receiver_alive)
+            .unwrap_or_else(|e| e.into_inner());
+        (!state.closed && state.receiver_alive).then_some(state.generation)
+    }
+
+    #[cfg(all(target_os = "windows", not(feature = "wgc")))]
+    pub fn is_connected(&self) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.closed && state.receiver_alive
+    }
+
+    #[cfg(all(target_os = "windows", feature = "wgc"))]
+    pub fn is_running(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running
+    }
+
+    pub fn close(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.shared.changed.notify_all();
+    }
+
+    pub fn deliver(&self, generation: u64, frame: Frame) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || !state.running || state.generation != generation || !state.receiver_alive
+        {
+            if let Some(pool) = &self.shared.pool {
+                pool.recycle(frame.raw);
+            }
+            return;
+        }
+        if state.frames.len() == self.shared.capacity {
+            if let Some(old) = state.frames.pop_front() {
+                if let Some(pool) = &self.shared.pool {
+                    pool.recycle(old.raw);
+                }
+            }
+        }
+        state.frames.push_back(frame);
+        self.shared.changed.notify_all();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for DeliveryGate {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -279,6 +521,87 @@ mod tests {
         let reused_large = pool.take(1024);
         assert_eq!(reused_small.as_ptr(), small_ptr);
         assert_eq!(reused_large.as_ptr(), large_ptr);
+    }
+
+    #[test]
+    fn pool_adapts_when_size_changes_and_pool_is_full() {
+        let pool = FrameBufferPool::new(1);
+        pool.recycle(Vec::with_capacity(128));
+        let large = pool.take(1024);
+        let ptr = large.as_ptr();
+        pool.recycle(large);
+        let reused = pool.take(1024);
+        assert_eq!(reused.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn newer_buffer_is_kept_when_an_old_buffer_returns_first() {
+        let pool = FrameBufferPool::new(1);
+        let old = Vec::with_capacity(128);
+        let large = pool.take(1024);
+        let ptr = large.as_ptr();
+        pool.recycle(old);
+        pool.recycle(large);
+        let reused = pool.take(1024);
+        assert_eq!(reused.as_ptr(), ptr);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn queue_retains_latest_and_clears_on_stop() {
+        let (gate, rx) = DeliveryGate::new(1, Duration::ZERO, None);
+        let generation = gate.start();
+        gate.deliver(generation, Frame::new(1, 1, vec![1; 4]));
+        gate.deliver(generation, Frame::new(1, 1, vec![2; 4]));
+        assert_eq!(rx.try_recv().unwrap().raw, vec![2; 4]);
+        gate.deliver(generation, Frame::new(1, 1, vec![3; 4]));
+        gate.stop();
+        assert!(rx.try_recv().is_err());
+        let new_generation = gate.start();
+        gate.deliver(generation, Frame::new(1, 1, vec![4; 4]));
+        gate.deliver(new_generation, Frame::new(1, 1, vec![5; 4]));
+        assert_eq!(rx.try_recv().unwrap().raw, vec![5; 4]);
+    }
+
+    #[test]
+    fn old_buffer_returned_late_does_not_evict_current_size() {
+        let pool = FrameBufferPool::new(1);
+        let old = Vec::with_capacity(128);
+        let current = pool.take(1024);
+        let ptr = current.as_ptr();
+        pool.recycle(current);
+        pool.recycle(old);
+        let reused = pool.take(1024);
+        assert_eq!(reused.as_ptr(), ptr);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn rate_limit_delays_the_final_frame_without_another_capture() {
+        let interval = Duration::from_millis(10);
+        let (gate, rx) = DeliveryGate::new(1, interval, None);
+        let generation = gate.start();
+        gate.deliver(generation, Frame::new(1, 1, vec![1; 4]));
+        let before_first_receive = std::time::Instant::now();
+        rx.recv().unwrap();
+        gate.deliver(generation, Frame::new(1, 1, vec![2; 4]));
+        gate.deliver(generation, Frame::new(1, 1, vec![3; 4]));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap().raw,
+            vec![3; 4]
+        );
+        assert!(before_first_receive.elapsed() >= interval);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn explicitly_closing_a_live_producer_disconnects_receiver() {
+        let (gate, rx) = DeliveryGate::new(1, Duration::ZERO, None);
+        gate.close();
+        assert_eq!(
+            rx.recv_timeout(Duration::ZERO).unwrap_err(),
+            std::sync::mpsc::RecvTimeoutError::Disconnected
+        );
     }
 
     #[test]

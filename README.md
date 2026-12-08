@@ -145,6 +145,18 @@ fn main() {
 
 -   Screen Record with Options (macOS / Windows)
 
+Both recorder constructors return an `xcap::FrameReceiver`. Use that type
+in explicit annotations instead of `std::sync::mpsc::Receiver<xcap::Frame>`.
+The receiver supports `recv`, `recv_timeout`, `try_recv`, `iter`, and `try_iter`.
+On macOS and Windows the queue defaults to one frame, replaces its oldest frame
+when full, and clears pending frames on `stop()`. On other platforms
+`FrameReceiver` is an alias for the standard library receiver.
+
+On macOS, run `cargo run --example monitor_record_macos_smoke` in a logged-in
+desktop session with screen recording permission. It uses ScreenCaptureKit
+to check frame delivery across two start/stop cycles and prints frame metadata.
+It does not save captured pixels.
+
 `VideoRecorderOptions` caps the frame rate, records a sub-rectangle in monitor
 units, and controls the cursor and own-window exclusion. Every `Frame` carries a
 `timestamp` measured from when the recorder was created. `OutputSize::Logical`

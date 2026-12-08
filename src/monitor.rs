@@ -1,12 +1,9 @@
-use std::sync::mpsc::Receiver;
-
+use crate::FrameReceiver;
 use image::RgbaImage;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::video_recorder::VideoRecorderOptions;
-use crate::{
-    VideoRecorder, error::XCapResult, platform::impl_monitor::ImplMonitor, video_recorder::Frame,
-};
+use crate::{VideoRecorder, error::XCapResult, platform::impl_monitor::ImplMonitor};
 
 #[derive(Debug, Clone)]
 pub struct Monitor {
@@ -98,7 +95,7 @@ impl Monitor {
         self.impl_monitor.capture_region(x, y, width, height)
     }
 
-    pub fn video_recorder(&self) -> XCapResult<(VideoRecorder, Receiver<Frame>)> {
+    pub fn video_recorder(&self) -> XCapResult<(VideoRecorder, FrameReceiver)> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.video_recorder_with_options(VideoRecorderOptions::default())
@@ -119,7 +116,7 @@ impl Monitor {
     pub fn video_recorder_with_options(
         &self,
         options: VideoRecorderOptions,
-    ) -> XCapResult<(VideoRecorder, Receiver<Frame>)> {
+    ) -> XCapResult<(VideoRecorder, FrameReceiver)> {
         let (impl_video_recorder, receiver) = self.impl_monitor.video_recorder(options)?;
 
         Ok((VideoRecorder::new(impl_video_recorder), receiver))
