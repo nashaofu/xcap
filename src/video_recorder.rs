@@ -60,12 +60,11 @@ impl FrameBufferPool {
     /// allocate a fresh `Vec::with_capacity(len)`.
     pub fn take(&self, len: usize) -> Vec<u8> {
         let mut guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
-        while let Some(mut buf) = guard.pop() {
-            let cap = buf.capacity();
-            if cap >= len && cap <= len.saturating_mul(2) {
-                buf.clear();
-                return buf;
-            }
+        if let Some(index) = guard
+            .iter()
+            .position(|buf| buf.capacity() >= len && buf.capacity() <= len.saturating_mul(2))
+        {
+            return guard.swap_remove(index);
         }
         drop(guard);
         Vec::with_capacity(len)
@@ -103,9 +102,11 @@ pub struct VideoRecorderOptions {
     /// [`OutputSize::Native`] frames, so callers must keep their own downscale
     /// as a fallback on every platform.
     pub output_size: OutputSize,
-    /// Override the internal platform-to-caller sync channel depth (`1..=16`).
+    /// Channel capacity, clamped to 1..=16 when set. Supported on macOS and Windows.
+    /// Queued or in-flight frames can be delivered after stop; create a new
+    /// recorder and receiver when a fresh stream is required.
     pub channel_capacity: Option<usize>,
-    /// Optional buffer pool reused by the platform capture callback.
+    /// Buffer reuse on macOS. Windows currently ignores this setting.
     pub buffer_pool: Option<FrameBufferPool>,
 }
 
@@ -150,12 +151,18 @@ impl VideoRecorderOptions {
         self.output_size = output_size;
         self
     }
-
+    /// Set the channel capacity, clamped to 1..=16. Supported on macOS and
+    /// Windows (DXGI and WGC). The default is a zero-capacity channel.
+    /// Queued frames remain readable after stop and across subsequent starts.
+    /// A send already in progress may also complete after stop; create a new
+    /// recorder and receiver when a fresh stream without old frames is required.
     pub fn channel_capacity(mut self, capacity: usize) -> Self {
         self.channel_capacity = Some(capacity.clamp(1, 16));
         self
     }
 
+    /// Reuse buffers on macOS. Windows currently ignores this setting.
+    /// Recycle `frame.raw` after consuming each frame to enable reuse.
     pub fn buffer_pool(mut self, pool: FrameBufferPool) -> Self {
         self.buffer_pool = Some(pool);
         self
@@ -260,6 +267,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pool_preserves_buffers_for_other_sizes() {
+        let pool = FrameBufferPool::new(2);
+        let small = Vec::with_capacity(128);
+        let large = Vec::with_capacity(1024);
+        let small_ptr = small.as_ptr();
+        let large_ptr = large.as_ptr();
+        pool.recycle(small);
+        pool.recycle(large);
+        let reused_small = pool.take(128);
+        let reused_large = pool.take(1024);
+        assert_eq!(reused_small.as_ptr(), small_ptr);
+        assert_eq!(reused_large.as_ptr(), large_ptr);
+    }
+
+    #[test]
     fn frame_buffer_pool_reuses_matching_buffers_and_caps_idle_count() {
         let pool = FrameBufferPool::new(2);
         let a = Vec::with_capacity(128);
@@ -274,7 +296,7 @@ mod tests {
         assert!(reused1.capacity() >= 128 && reused2.capacity() >= 128);
         assert!(reused1.as_ptr() != reused2.as_ptr());
 
-        // Returning mismatched capacities discards buffers instead of handing back wrong sizes.
+        // Mismatched capacities are not returned for this request.
         pool.recycle(vec![1u8; 64]);
         let larger = pool.take(128);
         assert!(larger.capacity() >= 128);

@@ -150,7 +150,12 @@ impl ImplVideoRecorder {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item = unsafe { interop.CreateForMonitor::<GraphicsCaptureItem>(h_monitor)? };
 
-        let (tx, rx) = sync_channel(0);
+        let (tx, rx) = sync_channel(
+            options
+                .channel_capacity
+                .map(|c| c.clamp(1, 16))
+                .unwrap_or(0),
+        );
 
         let recorder = Self {
             item,
