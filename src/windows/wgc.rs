@@ -67,6 +67,7 @@ pub(super) fn get_next_frame(
     y: u32,
     width: u32,
     height: u32,
+    pool: Option<&crate::FrameBufferPool>,
 ) -> XCapResult<Frame> {
     let frame_pool = frame_pool
         .as_ref()
@@ -94,6 +95,7 @@ pub(super) fn get_next_frame(
         y,
         width,
         height,
+        pool,
     )
 }
 
@@ -104,7 +106,7 @@ pub(super) fn process_frame_arrival(
     width: u32,
     height: u32,
 ) -> XCapResult<RgbaImage> {
-    let frame = get_next_frame(frame_pool, x, y, width, height)?;
+    let frame = get_next_frame(frame_pool, x, y, width, height, None)?;
 
     RgbaImage::from_raw(frame.width, frame.height, frame.raw)
         .ok_or(XCapError::new("RgbaImage::from_raw failed"))

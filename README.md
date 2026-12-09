@@ -145,6 +145,21 @@ fn main() {
 
 -   Screen Record with Options (macOS / Windows)
 
+Both recorder constructors return an `xcap::FrameReceiver`. Use that type
+in explicit annotations instead of `std::sync::mpsc::Receiver<xcap::Frame>`.
+The receiver supports `recv`, `recv_timeout`, `try_recv`, `iter`, and `try_iter`.
+On macOS and Windows the queue defaults to one frame, replaces its oldest frame
+when full, and clears pending frames on `stop()`. On other platforms
+`FrameReceiver` is an alias for the standard library receiver.
+
+On macOS, run `cargo run --example monitor_record_macos_smoke` in a logged-in
+desktop session with screen recording permission and `ffmpeg` with `libx264`
+available on `PATH`. It records a region of the primary display for three
+seconds as a silent H.264 MP4 and verifies that capture restarts after stopping.
+The default output is `target/examples/monitor_record_macos.mp4`. Pass a new
+path after `--` to choose a different file, for example
+`cargo run --example monitor_record_macos_smoke -- target/examples/demo.mp4`.
+
 `VideoRecorderOptions` caps the frame rate, records a sub-rectangle in monitor
 units, and controls the cursor and own-window exclusion. Every `Frame` carries a
 `timestamp` measured from when the recorder was created. `OutputSize::Logical`
@@ -247,7 +262,13 @@ fn main() {
 
 ```
 
-More examples in [examples](./examples). The recording examples can be run with:
+More examples in [examples](./examples). Run the examples for your platform with
+`bash scripts/run-examples.sh` from a graphical session with capture permission.
+On Windows, pass `--features wgc` to test that backend. Each run stores logs,
+screenshots and recordings in a new directory under `target/examples/`. The script
+continues after failures and exits with a nonzero status if any example fails.
+
+The recording examples can also be run individually:
 
 ```sh
 # Region + frame-rate cap, saves target/examples/monitor_record_region.png

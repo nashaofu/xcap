@@ -282,6 +282,7 @@ pub(super) fn texture_to_frame(
     y: u32,
     width: u32,
     height: u32,
+    pool: Option<&crate::FrameBufferPool>,
 ) -> XCapResult<Frame> {
     unsafe {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
@@ -337,17 +338,16 @@ pub(super) fn texture_to_frame(
             Some(&mut mapped),
         )?;
 
-        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        let len = (width as usize) * (height as usize) * 4;
+        let mut bgra = pool.map_or_else(|| Vec::with_capacity(len), |pool| pool.take(len));
         let src_ptr = mapped.pData as *const u8;
 
         for row in 0..height {
             let src_offset = (row * mapped.RowPitch) as usize;
-            let dst_offset = (row * width * 4) as usize;
-
             let src_slice =
                 std::slice::from_raw_parts(src_ptr.add(src_offset), (width * 4) as usize);
 
-            bgra[dst_offset..dst_offset + (width * 4) as usize].copy_from_slice(src_slice);
+            bgra.extend_from_slice(src_slice);
         }
 
         d3d_context.Unmap(Some(&resource), 0);

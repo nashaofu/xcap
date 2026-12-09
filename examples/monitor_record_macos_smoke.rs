@@ -1,0 +1,153 @@
+//! Record a screen region to an H.264 MP4 using ScreenCaptureKit and FFmpeg.
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("This example requires macOS and an active desktop session.");
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::Write,
+        path::PathBuf,
+        process::{Command, Stdio},
+        sync::mpsc::{RecvTimeoutError, TryRecvError},
+        time::{Duration, Instant},
+    };
+    use xcap::{CaptureRegion, FrameBufferPool, Monitor, VideoRecorderOptions};
+
+    const FPS: u32 = 15;
+    const FRAME_COUNT: u32 = 3 * FPS;
+
+    let mut args = std::env::args_os().skip(1);
+    let output = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/examples/monitor_record_macos.mp4"));
+    if args.next().is_some() {
+        return Err("usage: monitor_record_macos_smoke [output.mp4]".into());
+    }
+    if output.exists() {
+        return Err(format!("output already exists: {}", output.display()).into());
+    }
+    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let output = std::path::absolute(output)?;
+    let monitor = Monitor::all()?
+        .into_iter()
+        .find(|monitor| monitor.is_primary().unwrap_or(false))
+        .ok_or("no primary display found")?;
+    let pool = FrameBufferPool::new(2);
+    let options = VideoRecorderOptions::default()
+        .region(CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 320.min(monitor.width()?),
+            height: 240.min(monitor.height()?),
+        })
+        .fps(FPS)
+        .channel_capacity(1)
+        .buffer_pool(pool.clone());
+    let (recorder, frames) = monitor.video_recorder_with_options(options)?;
+
+    recorder.start()?;
+    recorder.start()?;
+    let first = frames.recv_timeout(Duration::from_secs(5))?;
+    let (width, height) = (first.width, first.height);
+    let frame_len = width as usize * height as usize * 4;
+    if width < 2 || height < 2 || first.raw.len() != frame_len {
+        return Err("invalid RGBA frame from ScreenCaptureKit".into());
+    }
+
+    let encoder = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-n", "-f", "rawvideo"])
+        .args(["-pixel_format", "rgba", "-video_size"])
+        .arg(format!("{width}x{height}"))
+        .arg("-framerate")
+        .arg(FPS.to_string())
+        .args([
+            "-i",
+            "pipe:0",
+            "-an",
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(&output)
+        .stdin(Stdio::piped())
+        .spawn();
+    let mut encoder = match encoder {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            let _ = recorder.stop();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Err(
+                    "FFmpeg is required; install a build with libx264 and put it on PATH".into(),
+                );
+            }
+            return Err(error.into());
+        }
+    };
+    let mut input = encoder.stdin.take().expect("encoder stdin is piped");
+
+    let recording = (|| -> Result<_, Box<dyn std::error::Error>> {
+        let started = Instant::now();
+        let mut latest = first;
+        for slot in 0..FRAME_COUNT {
+            let offset = Duration::from_secs_f64(f64::from(slot) / f64::from(FPS));
+            while let Some(remaining) = offset.checked_sub(started.elapsed()) {
+                let frame = match frames.recv_timeout(remaining) {
+                    Ok(frame) => frame,
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(error) => return Err(error.into()),
+                };
+                if (frame.width, frame.height) != (width, height) || frame.raw.len() != frame_len {
+                    return Err("frame dimensions changed during recording".into());
+                }
+                pool.recycle(std::mem::replace(&mut latest, frame).raw);
+            }
+            // Rawvideo has a fixed cadence. Repeat the last image if the desktop is idle.
+            input.write_all(&latest.raw)?;
+        }
+
+        let last_timestamp = latest.timestamp;
+        pool.recycle(latest.raw);
+        Ok(last_timestamp)
+    })();
+    drop(input);
+    let stopped = recorder.stop();
+    if recording.is_err() {
+        let _ = encoder.kill();
+    }
+    let status = encoder.wait()?;
+    let last_timestamp = recording?;
+    stopped?;
+    if !status.success() {
+        return Err(format!("MP4 encoder exited with {status}").into());
+    }
+
+    recorder.stop()?;
+    if !matches!(frames.try_recv(), Err(TryRecvError::Empty)) {
+        return Err("receiver should be open and empty after stop".into());
+    }
+    recorder.start()?;
+    let restarted = frames.recv_timeout(Duration::from_secs(5));
+    recorder.stop()?;
+    if restarted?.timestamp <= last_timestamp {
+        return Err("the restarted recorder did not yield a newer frame".into());
+    }
+
+    println!("Encoded {FRAME_COUNT} frames to {}", output.display());
+    println!("ScreenCaptureKit restart check passed");
+    Ok(())
+}

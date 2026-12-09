@@ -2,7 +2,10 @@ use std::thread;
 use xcap::Window;
 
 fn main() {
-    thread::sleep(std::time::Duration::from_secs(3));
+    let once = std::env::args().any(|arg| arg == "--once");
+    if !once {
+        thread::sleep(std::time::Duration::from_secs(3));
+    }
 
     let windows = Window::all().unwrap();
 
@@ -20,6 +23,9 @@ fn main() {
             );
         });
 
+        if once {
+            break;
+        }
         thread::sleep(std::time::Duration::from_secs(1));
     }
 }
