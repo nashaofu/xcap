@@ -228,7 +228,7 @@ impl FrameQueue {
         if now < deadline {
             return deadline.duration_since(now);
         }
-        let tolerance = Duration::from_millis(1).min(self.interval / 4);
+        let tolerance = Duration::from_millis(1).min(self.interval / 2);
         // Keep the cadence through small wakeup delays. After a long gap,
         // discard missed slots so they cannot be delivered as a burst.
         *next_delivery_at = Some((deadline + self.interval).max(now + (self.interval - tolerance)));
@@ -555,13 +555,16 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn pacing_delivers_near_the_cap_with_a_faster_source() {
-        let source_interval = Duration::from_micros(2500); // 400 Hz
         let wake_delay = Duration::from_micros(200);
         let run_time = Duration::from_secs(10);
         let start = std::time::Instant::now();
-        for (fps_cap, round_wait_to_millis) in
-            [(Some(360), false), (Some(360), true), (None, false)]
-        {
+        for (source_micros, fps_cap, round_wait_to_millis) in [
+            (2500, Some(360), false),
+            (2500, Some(360), true),
+            (2000, Some(360), true),
+            (2500, None, false),
+        ] {
+            let source_interval = Duration::from_micros(source_micros);
             let (gate, _) = DeliveryGate::new(1, fps_cap, None);
             let mut next_delivery_at = None;
             let mut next_source_frame = start;
@@ -610,7 +613,7 @@ mod tests {
                 assert!(
                     (minimum..=expected).contains(&delivered),
                     "delivered {delivered} frames, expected {minimum}..={expected} \
-                     (millisecond timeout: {round_wait_to_millis})"
+                     (source interval: {source_micros} µs, millisecond timeout: {round_wait_to_millis})"
                 );
             } else {
                 assert_eq!(delivered, run_time.as_nanos() / source_interval.as_nanos());

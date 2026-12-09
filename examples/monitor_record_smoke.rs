@@ -115,6 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let started = Instant::now();
         let mut latest = first;
         let mut captured = 1;
+        let mut pixels_changed = false;
         for slot in 0..FRAME_COUNT {
             let offset = Duration::from_secs_f64(f64::from(slot) / f64::from(FPS));
             while let Some(remaining) = offset.checked_sub(started.elapsed()) {
@@ -129,6 +130,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if require_live_frames && frame.timestamp <= latest.timestamp {
                     return Err("capture frame timestamps did not advance".into());
                 }
+                if require_live_frames && !pixels_changed && frame.raw != latest.raw {
+                    pixels_changed = true;
+                }
                 captured += 1;
                 pool.recycle(std::mem::replace(&mut latest, frame).raw);
             }
@@ -138,7 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let last_timestamp = latest.timestamp;
         pool.recycle(latest.raw);
-        Ok((last_timestamp, captured))
+        Ok((last_timestamp, captured, pixels_changed))
     })();
     drop(input);
     let stopped = recorder.stop();
@@ -146,13 +150,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = encoder.kill();
     }
     let status = encoder.wait()?;
-    let (last_timestamp, captured) = recording?;
+    let (last_timestamp, captured, pixels_changed) = recording?;
     stopped?;
     if !status.success() {
         return Err(format!("MP4 encoder exited with {status}").into());
     }
     if require_live_frames && captured < 2 {
         return Err("capture did not advance; keep the recorded region moving".into());
+    }
+    if require_live_frames && !pixels_changed {
+        return Err("captured pixels did not change; keep the recorded region moving".into());
     }
 
     recorder.stop()?;

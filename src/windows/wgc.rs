@@ -62,6 +62,7 @@ pub(super) static WINDOW_GRAPHICS_CAPTURE_ITEM: LazyLock<
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 enum FrameRead {
+    Pending,
     Complete(Frame),
     Resize(SizeInt32),
 }
@@ -72,6 +73,7 @@ pub(super) fn get_next_frame(
     pool: Option<&crate::FrameBufferPool>,
 ) -> XCapResult<Frame> {
     match read_frame(frame_pool, Some(region), pool)? {
+        FrameRead::Pending => Err(XCapError::new("WGC frame is not available yet")),
         FrameRead::Complete(frame) => Ok(frame),
         FrameRead::Resize(_) => Err(XCapError::new("WGC recording frame exceeds the texture")),
     }
@@ -85,12 +87,29 @@ fn read_frame(
     let frame_pool = frame_pool
         .as_ref()
         .ok_or(XCapError::new("Frame pool is null"))?;
-    let frame = guard(frame_pool.TryGetNextFrame()?, |val| {
+    let next = match frame_pool.TryGetNextFrame() {
+        Ok(frame) => frame,
+        // The windows binding uses the empty error for a successful null result.
+        Err(error) if error.code() == windows::core::Error::empty().code() => {
+            return Ok(FrameRead::Pending);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let frame = guard(next, |val| {
         val.Close().unwrap_or_else(|error| {
             log::error!("Direct3D11CaptureFrame Close failed: {:?}", error);
         });
     });
 
+    let content_size = if region.is_none() {
+        let size = frame.ContentSize()?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Ok(FrameRead::Pending);
+        }
+        Some(size)
+    } else {
+        None
+    };
     let surface = frame.Surface()?;
 
     let access = surface.cast::<IDirect3DDxgiInterfaceAccess>()?;
@@ -103,13 +122,11 @@ fn read_frame(
     } = match region {
         Some(region) => region,
         None => {
-            let size = frame.ContentSize()?;
+            let size =
+                content_size.ok_or_else(|| XCapError::new("WGC frame content size is missing"))?;
             let mut texture = D3D11_TEXTURE2D_DESC::default();
             unsafe { source_texture.GetDesc(&mut texture) };
             // A resize can make the frame's content and the pool texture differ.
-            if size.Width <= 0 || size.Height <= 0 {
-                return Err(XCapError::new("WGC frame has empty content"));
-            }
             let (width, height) = (size.Width as u32, size.Height as u32);
             if width > texture.Width || height > texture.Height {
                 return Ok(FrameRead::Resize(size));
@@ -151,6 +168,7 @@ fn wgc_capture(item: &GraphicsCaptureItem, region: Option<CaptureRegion>) -> XCa
                     .ok_or(XCapError::new("RgbaImage::from_raw failed"));
             }
             FrameRead::Resize(content_size) => size = content_size,
+            FrameRead::Pending => continue,
         }
     }
     Err(capture_timeout())
@@ -185,7 +203,10 @@ fn capture_once(
     frame_pool.FrameArrived(
         &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new({
             move |frame_pool, _| {
-                let _ = sender.send(read_frame(frame_pool, region, None));
+                let result = read_frame(frame_pool, region, None);
+                if !matches!(result, Ok(FrameRead::Pending)) {
+                    let _ = sender.send(result);
+                }
                 Ok(())
             }
         }),

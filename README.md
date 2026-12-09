@@ -165,8 +165,8 @@ cargo run --example monitor_record_smoke
 
 To verify capture continues after the first frame, keep the recorded region
 moving and pass `-- --require-live-frames`. That mode requires at least two
-captured frames with increasing timestamps before restart. The example reports
-the captured and encoded frame counts.
+captured frames with increasing timestamps and a pixel change in the recorded
+region before restart. The example reports the captured and encoded frame counts.
 
 On Windows, add `--features wgc` to use Windows Graphics Capture. The default
 output is `target/examples/monitor_record_smoke.mp4`. Pass a new path after
