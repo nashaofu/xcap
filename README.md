@@ -152,13 +152,20 @@ On macOS and Windows the queue defaults to one frame, replaces its oldest frame
 when full, and clears pending frames on `stop()`. On other platforms
 `FrameReceiver` is an alias for the standard library receiver.
 
-On macOS, run `cargo run --example monitor_record_macos_smoke` in a logged-in
-desktop session with screen recording permission and `ffmpeg` with `libx264`
-available on `PATH`. It records a region of the primary display for three
-seconds as a silent H.264 MP4 and verifies that capture restarts after stopping.
-The default output is `target/examples/monitor_record_macos.mp4`. Pass a new
-path after `--` to choose a different file, for example
-`cargo run --example monitor_record_macos_smoke -- target/examples/demo.mp4`.
+The recording smoke test works on macOS and Windows. It records a region of the
+primary display as a three-second silent H.264 MP4 and verifies that capture
+restarts after stopping. Run it in a logged-in
+desktop session with `ffmpeg` and `libx264` available on `PATH`. On macOS, grant
+screen recording permission. On Windows, move a window on the primary display
+if capture times out waiting for a desktop update.
+
+```sh
+cargo run --example monitor_record_smoke
+```
+
+On Windows, add `--features wgc` to use Windows Graphics Capture. The default
+output is `target/examples/monitor_record_smoke.mp4`. Pass a new path after
+`--` to choose a different file.
 
 `VideoRecorderOptions` caps the frame rate, records a sub-rectangle in monitor
 units, and controls the cursor and own-window exclusion. Every `Frame` carries a
@@ -262,11 +269,18 @@ fn main() {
 
 ```
 
-More examples in [examples](./examples). Run the examples for your platform with
-`bash scripts/run-examples.sh` from a graphical session with capture permission.
-On Windows, pass `--features wgc` to test that backend. Each run stores logs,
-screenshots and recordings in a new directory under `target/examples/`. The script
-continues after failures and exits with a nonzero status if any example fails.
+Run the [examples](./examples) from a graphical session with capture permission.
+Use `bash scripts/run-examples.sh` on macOS or Linux. On Windows, run these
+commands in PowerShell to test the default DXGI backend and WGC respectively.
+
+```powershell
+.\scripts\run-examples.ps1
+.\scripts\run-examples.ps1 --features wgc
+```
+
+Each run stores logs, screenshots and recordings in a new directory under
+`target/examples/`. The runner continues after failures and exits with a
+nonzero status if any example fails.
 
 The recording examples can also be run individually:
 

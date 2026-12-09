@@ -1,12 +1,12 @@
-//! Record a screen region to an H.264 MP4 using ScreenCaptureKit and FFmpeg.
+//! Record a region to an H.264 MP4 using FFmpeg and verify recorder restart.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("This example requires macOS and an active desktop session.");
+    eprintln!("This example requires video recorder options, supported on macOS and Windows.");
     std::process::ExitCode::FAILURE
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{
         io::Write,
@@ -24,9 +24,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = args
         .next()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target/examples/monitor_record_macos.mp4"));
+        .unwrap_or_else(|| PathBuf::from("target/examples/monitor_record_smoke.mp4"));
     if args.next().is_some() {
-        return Err("usage: monitor_record_macos_smoke [output.mp4]".into());
+        return Err("usage: monitor_record_smoke [output.mp4]".into());
     }
     if output.exists() {
         return Err(format!("output already exists: {}", output.display()).into());
@@ -55,11 +55,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     recorder.start()?;
     recorder.start()?;
-    let first = frames.recv_timeout(Duration::from_secs(5))?;
+    let next_frame = || {
+        frames
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => {
+                    "timed out waiting for a frame; try moving a window on the primary display"
+                }
+                RecvTimeoutError::Disconnected => "the capture frame stream disconnected",
+            })
+    };
+    let first = next_frame()?;
     let (width, height) = (first.width, first.height);
     let frame_len = width as usize * height as usize * 4;
     if width < 2 || height < 2 || first.raw.len() != frame_len {
-        return Err("invalid RGBA frame from ScreenCaptureKit".into());
+        return Err("invalid RGBA frame from the recorder".into());
     }
 
     let encoder = Command::new("ffmpeg")
@@ -141,13 +151,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("receiver should be open and empty after stop".into());
     }
     recorder.start()?;
-    let restarted = frames.recv_timeout(Duration::from_secs(5));
+    let restarted = next_frame();
     recorder.stop()?;
     if restarted?.timestamp <= last_timestamp {
         return Err("the restarted recorder did not yield a newer frame".into());
     }
 
     println!("Encoded {FRAME_COUNT} frames to {}", output.display());
-    println!("ScreenCaptureKit restart check passed");
+    println!("Recorder restart check passed");
     Ok(())
 }
