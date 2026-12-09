@@ -6,45 +6,38 @@ fn normalized(filename: &str) -> String {
     filename.replace(['|', '\\', ':', '/', '"'], "")
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let windows = Window::all().unwrap();
+    let windows = Window::all()?;
 
-    dir::create_all("target/windows", true).unwrap();
+    dir::create_all("target/windows", true)?;
 
-    let mut i = 0;
-    for window in windows {
-        // 最小化的窗口不能截屏
-        if window.is_minimized().unwrap() {
-            continue;
+    let mut saved = 0;
+    for (index, window) in windows.into_iter().enumerate() {
+        // The window may disappear or become unavailable after enumeration.
+        let capture = (|| -> xcap::XCapResult<_> {
+            if window.is_minimized()? {
+                return Ok(None);
+            }
+            let title = window.title()?;
+            let image = window.capture_image()?;
+            Ok(Some((title, image)))
+        })();
+        match capture {
+            Ok(Some((title, image))) => {
+                let filename = format!("target/windows/window-{index}-{}.png", normalized(&title));
+                image.save(&filename)?;
+                println!("Saved {filename}");
+                saved += 1;
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("Skipping window {index}: {error}"),
         }
-
-        println!(
-            "Window: {:?} {:?} {:?}",
-            window.title().unwrap(),
-            (
-                window.x().unwrap(),
-                window.y().unwrap(),
-                window.width().unwrap(),
-                window.height().unwrap()
-            ),
-            (
-                window.is_minimized().unwrap(),
-                window.is_maximized().unwrap()
-            )
-        );
-
-        let image = window.capture_image().unwrap();
-        image
-            .save(format!(
-                "target/windows/window-{}-{}.png",
-                i,
-                normalized(&window.title().unwrap())
-            ))
-            .unwrap();
-
-        i += 1;
     }
 
-    println!("运行耗时: {:?}", start.elapsed());
+    if saved == 0 {
+        return Err("no window screenshots could be saved".into());
+    }
+    println!("Saved {saved} window screenshots in {:?}", start.elapsed());
+    Ok(())
 }
