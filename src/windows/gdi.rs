@@ -14,7 +14,7 @@ use windows::{
             Gdi::{
                 BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
                 CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetCurrentObject,
-                GetDIBits, GetObjectW, GetWindowDC, HBITMAP, HDC, MONITOR_DEFAULTTONULL,
+                GetDIBits, GetObjectW, GetWindowDC, HBITMAP, HDC, HMONITOR, MONITOR_DEFAULTTONULL,
                 MonitorFromWindow, OBJ_BITMAP, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
@@ -25,7 +25,7 @@ use windows::{
             WindowsAndMessaging::{GetClassNameW, GetDesktopWindow, GetWindowRect},
         },
     },
-    core::{s, w},
+    core::{HRESULT, s, w},
 };
 
 use crate::{
@@ -38,16 +38,33 @@ use super::{
     utils::{bgra_to_rgba, get_os_major_version, load_library},
 };
 
+fn monitor_is_unscaled(monitor: HMONITOR) -> Option<bool> {
+    let shcore = load_library(w!("Shcore.dll")).ok()?;
+    // SAFETY: The module stays loaded through the call. DEVICE_SCALE_FACTOR
+    // is a 32-bit enum, and the output pointer refers to writable storage.
+    unsafe {
+        let address = GetProcAddress(*shcore, s!("GetScaleFactorForMonitor"))?;
+        let get_scale: unsafe extern "system" fn(HMONITOR, *mut i32) -> HRESULT =
+            mem::transmute(address);
+        let mut percent = 0;
+        get_scale(monitor, &mut percent).ok().ok()?;
+        Some(percent == 100)
+    }
+}
+
 fn physical_window_rect(hwnd: HWND) -> XCapResult<Option<RECT>> {
     let user32 = load_library(w!("user32.dll"))?;
     // SAFETY: The module stays loaded through both calls, and the resolved
     // export has the documented SetThreadDpiAwarenessContext signature.
     unsafe {
         let Some(address) = GetProcAddress(*user32, s!("SetThreadDpiAwarenessContext")) else {
-            // Legacy GetWindowRect can be DPI-virtualized. Use it only when
-            // the monitor's reported scale is 100%.
+            // GetDpiForMonitor can report system DPI for a system-aware
+            // caller. Check the target monitor's actual scale as well.
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
-            if monitor.is_invalid() || !get_scale_factor(monitor).is_ok_and(|scale| scale == 1.0) {
+            if monitor.is_invalid()
+                || monitor_is_unscaled(monitor) != Some(true)
+                || !get_scale_factor(monitor).is_ok_and(|scale| scale == 1.0)
+            {
                 return Ok(None);
             }
             let mut rect = RECT::default();
