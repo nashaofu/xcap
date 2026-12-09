@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::{
     Foundation::TypedEventHandler,
@@ -61,6 +61,7 @@ pub(crate) struct ImplVideoRecorder {
     item: GraphicsCaptureItem,
     runtime: Arc<Mutex<Option<WgcRuntime>>>,
     gate: Arc<DeliveryGate>,
+    fps_cap: Option<u32>,
     region: Option<CaptureRegion>,
     buffer_pool: Option<FrameBufferPool>,
     created: Instant,
@@ -127,6 +128,20 @@ impl ImplVideoRecorder {
             );
         }
 
+        let min_update_interval = match self.fps_cap {
+            // Some Windows builds retain the default throttle for intervals below 1 ms.
+            None => Some(Duration::from_millis(1)),
+            // The system default can miss 60 fps on a faster display. Leave
+            // headroom for compositor timing and enforce the cap in the queue.
+            Some(fps) if fps >= 60 => Some(Duration::from_secs_f64(0.5 / f64::from(fps))),
+            Some(_) => None,
+        };
+        if let Some(interval) = min_update_interval
+            && let Err(e) = session.SetMinUpdateInterval(interval.into())
+        {
+            log::debug!("SetMinUpdateInterval failed, using system default: {e:?}");
+        }
+
         Ok(WgcRuntime {
             frame_pool,
             session,
@@ -156,6 +171,7 @@ impl ImplVideoRecorder {
             item,
             runtime: Arc::new(Mutex::new(None)),
             gate,
+            fps_cap,
             region: options.region,
             buffer_pool: options.buffer_pool,
             created: Instant::now(),

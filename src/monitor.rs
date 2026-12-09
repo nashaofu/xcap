@@ -124,9 +124,10 @@ impl Monitor {
     /// Create a video recorder without an xcap frame-rate cap.
     ///
     /// This overrides `options.fps`. On macOS, ScreenCaptureKit uses its
-    /// maximum supported frame rate. On Windows, DXGI or WGC determines when
-    /// frames arrive. Actual delivery depends on screen updates and how fast
-    /// frames can be captured and consumed.
+    /// maximum supported frame rate. DXGI uses the desktop update cadence. WGC
+    /// requests a 1 ms minimum update interval where supported and otherwise
+    /// uses the system default. Actual delivery depends on screen updates and
+    /// how fast frames can be captured and consumed.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn video_recorder_with_native_fps(
         &self,

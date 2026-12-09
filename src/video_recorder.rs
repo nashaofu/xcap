@@ -554,25 +554,66 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
-    fn pacing_bounds_delivery_from_a_faster_source() {
+    fn pacing_delivers_near_the_cap_with_a_faster_source() {
+        let source_interval = Duration::from_micros(2500); // 400 Hz
+        let wake_delay = Duration::from_micros(200);
+        let run_time = Duration::from_secs(10);
         let start = std::time::Instant::now();
-        for fps_cap in [Some(360), None] {
+        for (fps_cap, round_wait_to_millis) in
+            [(Some(360), false), (Some(360), true), (None, false)]
+        {
             let (gate, _) = DeliveryGate::new(1, fps_cap, None);
             let mut next_delivery_at = None;
-            let delivered = (0..4000)
-                .filter(|i| {
-                    // A frame arrives every 2.5 ms (400 Hz).
-                    let now = start + Duration::from_micros(i * 2500);
-                    gate.shared
-                        .delivery_wait(now, &mut next_delivery_at)
-                        .is_zero()
-                })
-                .count();
+            let mut next_source_frame = start;
+            let mut wake_at = None;
+            let mut delivered = 0;
+
+            loop {
+                // A new frame replaces any pending frame. A timed wake can also
+                // deliver a pending frame between source arrivals.
+                let now = wake_at.map_or(next_source_frame, |wake| next_source_frame.min(wake));
+                let elapsed = now.duration_since(start);
+                if elapsed >= run_time {
+                    break;
+                }
+                if now == next_source_frame {
+                    next_source_frame += source_interval;
+                }
+                let wait = gate.shared.delivery_wait(now, &mut next_delivery_at);
+                if wait.is_zero() {
+                    delivered += 1;
+                    wake_at = None;
+                    if let Some(fps) = fps_cap {
+                        assert!(
+                            (delivered - 1) * 1_000_000_000 <= elapsed.as_nanos() * u128::from(fps)
+                        );
+                    }
+                } else {
+                    let timer_wait = if round_wait_to_millis {
+                        // Model the millisecond timeout of a Windows condition variable.
+                        Duration::from_millis(wait.as_nanos().div_ceil(1_000_000) as u64)
+                    } else {
+                        wait + wake_delay
+                    };
+                    wake_at = Some(now + timer_wait);
+                }
+            }
 
             if let Some(fps) = fps_cap {
-                assert!(delivered <= fps as usize * 10);
+                let expected = u128::from(fps) * u128::from(run_time.as_secs());
+                // Allow up to 2% throughput loss from millisecond rounding.
+                let minimum = if round_wait_to_millis {
+                    (expected * 98).div_ceil(100)
+                } else {
+                    expected - 1
+                };
+                assert!(
+                    (minimum..=expected).contains(&delivered),
+                    "delivered {delivered} frames, expected {minimum}..={expected} \
+                     (millisecond timeout: {round_wait_to_millis})"
+                );
             } else {
-                assert_eq!(delivered, 4000);
+                assert_eq!(delivered, run_time.as_nanos() / source_interval.as_nanos());
             }
         }
     }
