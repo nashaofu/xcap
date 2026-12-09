@@ -206,8 +206,9 @@ fn capture_window_bitmap(
         return Err(XCapError::new("Window has empty visible bounds"));
     }
     unsafe {
-        let mut bitmap_width = window_width;
-        let mut bitmap_height = window_height;
+        let bitmap_bounds = window_rect.unwrap_or(window_bounds);
+        let mut bitmap_width = bitmap_bounds.right - bitmap_bounds.left;
+        let mut bitmap_height = bitmap_bounds.bottom - bitmap_bounds.top;
 
         let scope_guard_hdc_window = guard(GetWindowDC(Some(hwnd)), |val| {
             if ReleaseDC(Some(hwnd), val) != 1 {

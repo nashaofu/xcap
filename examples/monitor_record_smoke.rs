@@ -9,6 +9,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{
+        fs::{self, File},
         io::Write,
         path::PathBuf,
         process::{Command, Stdio},
@@ -73,6 +74,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("invalid RGBA frame from the recorder".into());
     }
 
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let staging_dir = output.with_file_name(format!(".xcap-smoke-{}-{run_id}", std::process::id()));
+    fs::create_dir(&staging_dir)?;
+    let staging_dir = scopeguard::guard(staging_dir, |dir| {
+        let _ = fs::remove_file(dir.join("capture.mp4"));
+        let _ = fs::remove_dir(dir);
+    });
+    let staged_output = staging_dir.join("capture.mp4");
+
     let encoder = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-n", "-f", "rawvideo"])
         .args(["-pixel_format", "rgba", "-video_size"])
@@ -94,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "-f",
             "mp4",
         ])
-        .arg(&output)
+        .arg(&staged_output)
         .stdin(Stdio::piped())
         .spawn();
     let mut encoder = match encoder {
@@ -172,6 +184,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if restarted?.timestamp <= last_timestamp {
         return Err("the restarted recorder did not yield a newer frame".into());
     }
+
+    let mut staged = File::open(&staged_output)?;
+    let mut published = scopeguard::guard(File::create_new(&output)?, |file| {
+        drop(file);
+        let _ = fs::remove_file(&output);
+    });
+    std::io::copy(&mut staged, &mut *published)?;
+    drop(scopeguard::ScopeGuard::into_inner(published));
 
     println!("Encoded {FRAME_COUNT} frames to {}", output.display());
     println!("Received {captured} capture frames before restart");
