@@ -9,7 +9,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{
-        fs::{self, File},
+        fs,
         io::Write,
         path::PathBuf,
         process::{Command, Stdio},
@@ -185,16 +185,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("the restarted recorder did not yield a newer frame".into());
     }
 
-    let mut staged = File::open(&staged_output)?;
-    let mut published = scopeguard::guard(File::create_new(&output)?, |file| {
-        drop(file);
-        let _ = fs::remove_file(&output);
-    });
-    std::io::copy(&mut staged, &mut *published)?;
-    drop(scopeguard::ScopeGuard::into_inner(published));
+    publish(&staged_output, &output)?;
 
     println!("Encoded {FRAME_COUNT} frames to {}", output.display());
     println!("Received {captured} capture frames before restart");
     println!("Recorder restart check passed");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn publish(staged: &std::path::Path, output: &std::path::Path) -> std::io::Result<()> {
+    std::fs::hard_link(staged, output)
+}
+
+#[cfg(target_os = "windows")]
+fn publish(
+    staged: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use widestring::U16CString;
+    use windows::{Win32::Storage::FileSystem::MoveFileW, core::PCWSTR};
+
+    let staged = U16CString::from_os_str(staged)?;
+    let output = U16CString::from_os_str(output)?;
+    // SAFETY: Both pointers refer to NUL-terminated strings alive through the call.
+    // The staging directory is beside the output, so MoveFileW renames within
+    // the same volume and fails if the destination already exists.
+    unsafe { MoveFileW(PCWSTR(staged.as_ptr()), PCWSTR(output.as_ptr()))? };
     Ok(())
 }

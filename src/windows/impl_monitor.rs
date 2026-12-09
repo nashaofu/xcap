@@ -115,7 +115,7 @@ fn get_hi_dpi_scale_factor(h_monitor: HMONITOR) -> XCapResult<f32> {
     }
 }
 
-fn get_scale_factor(h_monitor: HMONITOR) -> XCapResult<f32> {
+pub(super) fn get_scale_factor(h_monitor: HMONITOR) -> XCapResult<f32> {
     let scale_factor = match get_hi_dpi_scale_factor(h_monitor) {
         Ok(val) => val,
         Err(err) => {

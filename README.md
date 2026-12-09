@@ -170,7 +170,8 @@ region before restart. The example reports the captured and encoded frame counts
 
 On Windows, add `--features wgc` to use Windows Graphics Capture. The default
 output is `target/examples/monitor_record_smoke.mp4`. Pass a new path after
-`--` to choose a different file.
+`--` to choose a different file. On macOS, the output filesystem must support hard links
+so the example can publish the completed MP4 atomically.
 
 `VideoRecorderOptions` caps the frame rate, records a sub-rectangle in monitor
 units, and controls the cursor and own-window exclusion. Every `Frame` carries a

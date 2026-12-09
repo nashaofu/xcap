@@ -14,8 +14,8 @@ use windows::{
             Gdi::{
                 BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
                 CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetCurrentObject,
-                GetDIBits, GetObjectW, GetWindowDC, HBITMAP, HDC, OBJ_BITMAP, ReleaseDC, SRCCOPY,
-                SelectObject,
+                GetDIBits, GetObjectW, GetWindowDC, HBITMAP, HDC, MONITOR_DEFAULTTONULL,
+                MonitorFromWindow, OBJ_BITMAP, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
@@ -33,7 +33,10 @@ use crate::{
     platform::utils::get_window_bounds,
 };
 
-use super::utils::{bgra_to_rgba, get_os_major_version, load_library};
+use super::{
+    impl_monitor::get_scale_factor,
+    utils::{bgra_to_rgba, get_os_major_version, load_library},
+};
 
 fn physical_window_rect(hwnd: HWND) -> XCapResult<Option<RECT>> {
     let user32 = load_library(w!("user32.dll"))?;
@@ -41,7 +44,15 @@ fn physical_window_rect(hwnd: HWND) -> XCapResult<Option<RECT>> {
     // export has the documented SetThreadDpiAwarenessContext signature.
     unsafe {
         let Some(address) = GetProcAddress(*user32, s!("SetThreadDpiAwarenessContext")) else {
-            return Ok(None);
+            // Legacy GetWindowRect can be DPI-virtualized. Use it only when
+            // the monitor's reported scale is 100%.
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+            if monitor.is_invalid() || !get_scale_factor(monitor).is_ok_and(|scale| scale == 1.0) {
+                return Ok(None);
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect)?;
+            return Ok(Some(rect));
         };
         let set_context: unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT =
             mem::transmute(address);
