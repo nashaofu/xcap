@@ -1,23 +1,31 @@
 use std::{ffi::c_void, mem};
 
-use image::{DynamicImage, RgbaImage, imageops::FilterType};
+use image::{
+    RgbaImage,
+    imageops::{FilterType, crop_imm, resize},
+};
 use scopeguard::guard;
 use widestring::U16CString;
-use windows::Win32::{
-    Foundation::{GetLastError, HWND, MAX_PATH, RECT},
-    Graphics::{
-        Dwm::DwmIsCompositionEnabled,
-        Gdi::{
-            BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
-            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetCurrentObject,
-            GetDIBits, GetObjectW, GetWindowDC, HBITMAP, HDC, OBJ_BITMAP, ReleaseDC, SRCCOPY,
-            SelectObject,
+use windows::{
+    Win32::{
+        Foundation::{GetLastError, HWND, MAX_PATH, RECT},
+        Graphics::{
+            Dwm::DwmIsCompositionEnabled,
+            Gdi::{
+                BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+                CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetCurrentObject,
+                GetDIBits, GetObjectW, GetWindowDC, HBITMAP, HDC, OBJ_BITMAP, ReleaseDC, SRCCOPY,
+                SelectObject,
+            },
+        },
+        Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
+        System::LibraryLoader::GetProcAddress,
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE},
+            WindowsAndMessaging::{GetClassNameW, GetDesktopWindow, GetWindowRect},
         },
     },
-    Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-    UI::WindowsAndMessaging::{
-        GetClassNameW, GetDesktopWindow, GetWindowInfo, GetWindowRect, WINDOWINFO,
-    },
+    core::{s, w},
 };
 
 use crate::{
@@ -25,7 +33,30 @@ use crate::{
     platform::utils::get_window_bounds,
 };
 
-use super::utils::{bgra_to_rgba, get_os_major_version};
+use super::utils::{bgra_to_rgba, get_os_major_version, load_library};
+
+fn physical_window_rect(hwnd: HWND) -> XCapResult<Option<RECT>> {
+    let user32 = load_library(w!("user32.dll"))?;
+    // SAFETY: The module stays loaded through both calls, and the resolved
+    // export has the documented SetThreadDpiAwarenessContext signature.
+    unsafe {
+        let Some(address) = GetProcAddress(*user32, s!("SetThreadDpiAwarenessContext")) else {
+            return Ok(None);
+        };
+        let set_context: unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT =
+            mem::transmute(address);
+        let previous = set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        if previous.0.is_null() {
+            return Err(XCapError::new("SetThreadDpiAwarenessContext failed"));
+        }
+        let _restore = guard(previous, |context| {
+            set_context(context);
+        });
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect)?;
+        Ok(Some(rect))
+    }
+}
 
 fn to_rgba_image(
     hdc_mem: HDC,
@@ -126,6 +157,9 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
 
     let window_width = window_bounds.right - window_bounds.left;
     let window_height = window_bounds.bottom - window_bounds.top;
+    if window_width <= 0 || window_height <= 0 {
+        return Err(XCapError::new("Window has empty visible bounds"));
+    }
     unsafe {
         let mut bitmap_width = window_width;
         let mut bitmap_height = window_height;
@@ -147,6 +181,9 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
         {
             bitmap_width = bitmap.bmWidth;
             bitmap_height = bitmap.bmHeight;
+        }
+        if bitmap_width <= 0 || bitmap_height <= 0 {
+            return Err(XCapError::new("Window has empty bitmap bounds"));
         }
 
         let scope_guard_hdc_mem = guard(CreateCompatibleDC(Some(*scope_guard_hdc_window)), |val| {
@@ -203,18 +240,6 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
             bitmap_height,
         )?;
 
-        let mut window_rect = RECT::default();
-        GetWindowRect(hwnd, &mut window_rect)?;
-
-        let scale_factor = bitmap_width as f32 / window_width as f32;
-        // 桌面窗口管理器（DWM）会为部分窗口添加不可见的 resize 边框（通常 8px 左右），
-        // PrintWindow 会将这个边框也一起截图，所以需要裁剪掉这个区域
-        let mut x = (window_bounds.left - window_rect.left) as f32 * scale_factor;
-        let mut y = (window_bounds.top - window_rect.top) as f32 * scale_factor;
-
-        let mut window_info = WINDOWINFO::default();
-        GetWindowInfo(hwnd, &mut window_info)?;
-
         let mut lp_class_name = [0u16; MAX_PATH as usize];
         let lp_class_name_length = GetClassNameW(hwnd, &mut lp_class_name) as usize;
 
@@ -222,24 +247,60 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
             .to_string()
             .unwrap_or_default();
 
-        // #32770 为标准 Dialog，DWM 虽然会为它添加 resize 边框，但 PrintWindow 却不会将边框一起截图，所以不需要裁剪
-        if class_name == "#32770" {
-            x = 0.0;
-            y = 0.0;
+        // PrintWindow omits the invisible resize border for standard dialogs.
+        // On older Windows the thread DPI API is unavailable, so retain the full bitmap.
+        let mut image = image;
+        if class_name != "#32770"
+            && let Some(window_rect) = physical_window_rect(hwnd)?
+        {
+            let full_width = window_rect.right - window_rect.left;
+            let full_height = window_rect.bottom - window_rect.top;
+            if full_width <= 0 || full_height <= 0 {
+                return Err(XCapError::new("Window has empty outer bounds"));
+            }
+            let to_bitmap = |edge: i32, origin: i32, full: i32, bitmap: i32| {
+                let offset = (i64::from(edge) - i64::from(origin)).clamp(0, i64::from(full));
+                ((offset * i64::from(bitmap) + i64::from(full) / 2) / i64::from(full)) as u32
+            };
+            let left = to_bitmap(
+                window_bounds.left,
+                window_rect.left,
+                full_width,
+                bitmap_width,
+            );
+            let right = to_bitmap(
+                window_bounds.right,
+                window_rect.left,
+                full_width,
+                bitmap_width,
+            );
+            let top = to_bitmap(
+                window_bounds.top,
+                window_rect.top,
+                full_height,
+                bitmap_height,
+            );
+            let bottom = to_bitmap(
+                window_bounds.bottom,
+                window_rect.top,
+                full_height,
+                bitmap_height,
+            );
+            if right <= left || bottom <= top {
+                return Err(XCapError::new(
+                    "Visible window bounds do not overlap the bitmap",
+                ));
+            }
+            if (left, top, right, bottom) != (0, 0, image.width(), image.height()) {
+                image = crop_imm(&image, left, top, right - left, bottom - top).to_image();
+            }
         }
 
-        Ok(DynamicImage::ImageRgba8(image)
-            .resize(
-                window_width as u32,
-                window_height as u32,
-                FilterType::CatmullRom,
-            )
-            .crop(
-                x as u32,
-                y as u32,
-                window_width as u32,
-                window_height as u32,
-            )
-            .to_rgba8())
+        Ok(resize(
+            &image,
+            window_width as u32,
+            window_height as u32,
+            FilterType::CatmullRom,
+        ))
     }
 }

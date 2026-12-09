@@ -103,7 +103,7 @@ impl FrameBufferPool {
 /// Options for [`crate::Monitor::video_recorder_with_options`].
 #[derive(Debug, Clone)]
 pub struct VideoRecorderOptions {
-    /// Upper bound on the delivered frame rate, clamped to `1..=360`.
+    /// Upper bound on the sustained frame rate delivered by [`FrameReceiver`], clamped to `1..=360`.
     pub fps: u32,
     /// Sub-rectangle of the monitor to record, in monitor units.
     /// `None` records the whole monitor.

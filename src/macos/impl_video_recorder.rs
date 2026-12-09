@@ -392,8 +392,11 @@ impl ImplVideoRecorder {
         };
 
         let channel_cap = options.channel_capacity.map(|c| c.clamp(1, 16));
-        let (gate, rx) =
-            DeliveryGate::new(channel_cap.unwrap_or(1), None, options.buffer_pool.clone());
+        let (gate, rx) = DeliveryGate::new(
+            channel_cap.unwrap_or(1),
+            fps_cap,
+            options.buffer_pool.clone(),
+        );
         let running = Arc::new(AtomicBool::new(false));
         let queue = DispatchQueue::new("XCapStreamOutput", DispatchQueueAttr::SERIAL);
 
