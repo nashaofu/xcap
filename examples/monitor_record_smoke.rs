@@ -20,13 +20,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const FPS: u32 = 15;
     const FRAME_COUNT: u32 = 3 * FPS;
 
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    let require_live_frames = args.next_if(|arg| arg == "--require-live-frames").is_some();
     let output = args
         .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("target/examples/monitor_record_smoke.mp4"));
     if args.next().is_some() {
-        return Err("usage: monitor_record_smoke [output.mp4]".into());
+        return Err("usage: monitor_record_smoke [--require-live-frames] [output.mp4]".into());
     }
     if output.exists() {
         return Err(format!("output already exists: {}", output.display()).into());
@@ -113,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let recording = (|| -> Result<_, Box<dyn std::error::Error>> {
         let started = Instant::now();
         let mut latest = first;
+        let mut captured = 1;
         for slot in 0..FRAME_COUNT {
             let offset = Duration::from_secs_f64(f64::from(slot) / f64::from(FPS));
             while let Some(remaining) = offset.checked_sub(started.elapsed()) {
@@ -124,6 +126,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if (frame.width, frame.height) != (width, height) || frame.raw.len() != frame_len {
                     return Err("frame dimensions changed during recording".into());
                 }
+                if require_live_frames && frame.timestamp <= latest.timestamp {
+                    return Err("capture frame timestamps did not advance".into());
+                }
+                captured += 1;
                 pool.recycle(std::mem::replace(&mut latest, frame).raw);
             }
             // Rawvideo has a fixed cadence. Repeat the last image if the desktop is idle.
@@ -132,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let last_timestamp = latest.timestamp;
         pool.recycle(latest.raw);
-        Ok(last_timestamp)
+        Ok((last_timestamp, captured))
     })();
     drop(input);
     let stopped = recorder.stop();
@@ -140,10 +146,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = encoder.kill();
     }
     let status = encoder.wait()?;
-    let last_timestamp = recording?;
+    let (last_timestamp, captured) = recording?;
     stopped?;
     if !status.success() {
         return Err(format!("MP4 encoder exited with {status}").into());
+    }
+    if require_live_frames && captured < 2 {
+        return Err("capture did not advance; keep the recorded region moving".into());
     }
 
     recorder.stop()?;
@@ -158,6 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("Encoded {FRAME_COUNT} frames to {}", output.display());
+    println!("Received {captured} capture frames before restart");
     println!("Recorder restart check passed");
     Ok(())
 }

@@ -80,6 +80,12 @@ impl ImplVideoRecorder {
             }
             None => (0, 0, item_size.Width as u32, item_size.Height as u32),
         };
+        let region = CaptureRegion {
+            x,
+            y,
+            width,
+            height,
+        };
 
         let device = {
             let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&*IDXGIDEVICE)? };
@@ -101,12 +107,11 @@ impl ImplVideoRecorder {
             &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                 move |frame_pool, _| {
                     let now = created.elapsed();
-                    let mut frame =
-                        get_next_frame(frame_pool, x, y, width, height, buffer_pool.as_ref())
-                            .map_err(|error| {
-                                log::error!("wgc get_next_frame failed: {error}");
-                                WindowsError::empty()
-                            })?;
+                    let mut frame = get_next_frame(frame_pool, region, buffer_pool.as_ref())
+                        .map_err(|error| {
+                            log::error!("wgc get_next_frame failed: {error}");
+                            WindowsError::empty()
+                        })?;
                     frame.timestamp = now;
 
                     gate.deliver(generation, frame);

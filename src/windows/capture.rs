@@ -80,28 +80,7 @@ pub(super) fn capture_monitor(
 
 #[cfg(feature = "wgc")]
 pub(super) fn capture_window(window: &ImplWindow) -> XCapResult<RgbaImage> {
-    use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-
-    use super::{
-        utils::{get_process_is_dpi_awareness, open_process},
-        wgc,
-    };
-
-    // 在win10之后，不同窗口有不同的dpi，所以可能存在截图不全或者截图有较大空白，实际窗口没有填充满图片
-    // 如果窗口不感知dpi，那么就不需要缩放，如果当前进程感知dpi，那么也不需要缩放
-    let scope_guard_handle = open_process(PROCESS_QUERY_LIMITED_INFORMATION, false, window.pid()?)?;
-    let window_is_dpi_awareness = get_process_is_dpi_awareness(*scope_guard_handle)?;
-    let current_process_is_dpi_awareness =
-        unsafe { get_process_is_dpi_awareness(GetCurrentProcess())? };
-
-    let scale_factor = if !window_is_dpi_awareness || current_process_is_dpi_awareness {
-        1.0
-    } else {
-        window.current_monitor()?.scale_factor()?
-    };
-    let width = (window.width()? as f32 * scale_factor).ceil() as u32;
-    let height = (window.height()? as f32 * scale_factor).ceil() as u32;
-    wgc::capture_window(window.hwnd, 0, 0, width, height)
+    super::wgc::capture_window(window.hwnd)
 }
 
 #[cfg(not(feature = "wgc"))]

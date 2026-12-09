@@ -226,6 +226,7 @@ Usage: cargo run --example monitor_record_options -- [OPTIONS]
             let mut count = 0u32;
             let mut first = None;
             let mut last = None;
+            let mut first_frame = None;
             let mut size = (0u32, 0u32);
 
             while !worker_done.load(Ordering::Acquire) {
@@ -244,31 +245,37 @@ Usage: cargo run --example monitor_record_options -- [OPTIONS]
                         }
 
                         if count == 1 {
-                            if let Some(parent) = std::path::Path::new(&out).parent() {
-                                fs::create_dir_all(parent).expect("create output directory");
-                            }
-                            RgbaImage::from_raw(frame.width, frame.height, frame.raw)
-                                .expect("frame buffer matches the reported dimensions")
-                                .save(&out)
-                                .expect("save first frame");
-                            println!("saved first frame to {out}");
+                            first_frame = Some(frame);
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err("capture stream disconnected");
+                    }
                 }
             }
 
-            (count, first, last, size)
+            Ok((count, first, last, size, first_frame))
         });
 
         recorder.start()?;
         thread::sleep(Duration::from_secs(args.seconds));
-        recorder.stop()?;
-
-        thread::sleep(Duration::from_millis(300));
         done.store(true, Ordering::Release);
-        let (count, first, last, size) = worker.join().expect("frame worker panicked");
+        let stopped = recorder.stop();
+        let (count, first, last, size, first_frame) =
+            worker.join().expect("frame worker panicked")?;
+        stopped?;
+        let frame = first_frame.ok_or("no frames received during recording")?;
+        if let Some(parent) = std::path::Path::new(&out)
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+        }
+        RgbaImage::from_raw(frame.width, frame.height, frame.raw)
+            .ok_or("frame buffer does not match the reported dimensions")?
+            .save(&out)?;
+        println!("saved first frame to {out}");
 
         let span = match (first, last) {
             (Some(first), Some(last)) => last - first,

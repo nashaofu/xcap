@@ -153,8 +153,53 @@ pub(super) fn capture_monitor(x: i32, y: i32, width: i32, height: i32) -> XCapRe
 }
 
 pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
-    let window_bounds = get_window_bounds(hwnd)?;
+    let is_dialog = unsafe {
+        let mut class_name = [0u16; MAX_PATH as usize];
+        let len = GetClassNameW(hwnd, &mut class_name) as usize;
+        U16CString::from_vec_truncate(&class_name[..len])
+            .to_string()
+            .is_ok_and(|name| name == "#32770")
+    };
+    let bounds = || -> XCapResult<_> {
+        // PrintWindow omits the invisible resize border for standard dialogs.
+        let outer = if is_dialog {
+            None
+        } else {
+            physical_window_rect(hwnd)?
+        };
+        let visible = get_window_bounds(hwnd)?;
+        // Reject a pair of rectangles sampled across a move or resize.
+        if outer.is_some() && physical_window_rect(hwnd)? != outer {
+            return Ok(None);
+        }
+        // Cropping depends on sizes and relative offsets, not screen position.
+        let origin = outer.unwrap_or(visible);
+        let relative = |rect: RECT| RECT {
+            left: rect.left - origin.left,
+            top: rect.top - origin.top,
+            right: rect.right - origin.left,
+            bottom: rect.bottom - origin.top,
+        };
+        Ok(Some((relative(visible), outer.map(relative))))
+    };
 
+    for _ in 0..3 {
+        let Some((visible, outer)) = bounds()? else {
+            continue;
+        };
+        let image = capture_window_bitmap(hwnd, visible, outer);
+        if bounds()? == Some((visible, outer)) {
+            return image;
+        }
+    }
+    Err(XCapError::new("Window bounds changed during capture"))
+}
+
+fn capture_window_bitmap(
+    hwnd: HWND,
+    window_bounds: RECT,
+    window_rect: Option<RECT>,
+) -> XCapResult<RgbaImage> {
     let window_width = window_bounds.right - window_bounds.left;
     let window_height = window_bounds.bottom - window_bounds.top;
     if window_width <= 0 || window_height <= 0 {
@@ -240,19 +285,8 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
             bitmap_height,
         )?;
 
-        let mut lp_class_name = [0u16; MAX_PATH as usize];
-        let lp_class_name_length = GetClassNameW(hwnd, &mut lp_class_name) as usize;
-
-        let class_name = U16CString::from_vec_truncate(&lp_class_name[0..lp_class_name_length])
-            .to_string()
-            .unwrap_or_default();
-
-        // PrintWindow omits the invisible resize border for standard dialogs.
-        // On older Windows the thread DPI API is unavailable, so retain the full bitmap.
         let mut image = image;
-        if class_name != "#32770"
-            && let Some(window_rect) = physical_window_rect(hwnd)?
-        {
+        if let Some(window_rect) = window_rect {
             let full_width = window_rect.right - window_rect.left;
             let full_height = window_rect.bottom - window_rect.top;
             if full_width <= 0 || full_height <= 0 {

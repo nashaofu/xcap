@@ -81,6 +81,12 @@ impl Window {
 }
 
 impl Window {
+    /// Capture an image of this window.
+    ///
+    /// On Windows, the GDI backend needs Windows 10 version 1607 or later to
+    /// crop invisible window borders using physical coordinates. When the
+    /// thread DPI API is unavailable, the full bitmap is resized to the visible
+    /// window dimensions and can include those borders.
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
         self.impl_window.capture_image()
     }
