@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{LazyLock, Mutex, mpsc::channel},
+    sync::{
+        LazyLock, Mutex,
+        mpsc::{Receiver, RecvTimeoutError, channel},
+    },
     time::{Duration, Instant},
 };
 
@@ -232,17 +235,31 @@ fn capture_once(
     }
 
     session.StartCapture()?;
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .ok_or_else(capture_timeout)?;
-    receiver
-        .recv_timeout(remaining)
-        .map_err(|error| match error {
-            std::sync::mpsc::RecvTimeoutError::Timeout => capture_timeout(),
-            std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                XCapError::new("WGC frame callback disconnected before delivering a frame")
+    wait_for_frame(&receiver, deadline)
+}
+
+fn wait_for_frame(
+    receiver: &Receiver<XCapResult<FrameRead>>,
+    deadline: Instant,
+) -> XCapResult<FrameRead> {
+    let mut last_read_error = None;
+    let failure = loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break capture_timeout();
+        };
+        match receiver.recv_timeout(remaining) {
+            Ok(Ok(frame)) => return Ok(frame),
+            Ok(Err(error)) => last_read_error = Some(error),
+            Err(RecvTimeoutError::Timeout) => break capture_timeout(),
+            Err(RecvTimeoutError::Disconnected) => {
+                break XCapError::new("WGC frame callback disconnected before delivering a frame");
             }
-        })?
+        }
+    };
+    Err(match last_read_error {
+        Some(error) => XCapError::new(format!("{failure}. Last frame read error: {error}")),
+        None => failure,
+    })
 }
 
 pub(super) fn capture_monitor(
@@ -280,5 +297,36 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
         window_items.insert(key, item.clone());
         wgc_capture(&item, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_accepts_a_valid_frame_after_a_read_error() {
+        let (sender, receiver) = channel();
+        sender.send(Err(XCapError::new("failed frame"))).unwrap();
+        sender
+            .send(Ok(FrameRead::Complete(Frame::new(1, 1, vec![1; 4]))))
+            .unwrap();
+
+        let result = wait_for_frame(&receiver, Instant::now() + Duration::from_secs(3));
+        assert!(matches!(result, Ok(FrameRead::Complete(frame)) if frame.raw == [1; 4]));
+    }
+
+    #[test]
+    fn screenshot_reports_the_last_read_error_on_disconnect() {
+        let (sender, receiver) = channel();
+        sender.send(Err(XCapError::new("first failure"))).unwrap();
+        sender.send(Err(XCapError::new("latest failure"))).unwrap();
+        drop(sender);
+
+        let Err(error) = wait_for_frame(&receiver, Instant::now() + Duration::from_secs(3)) else {
+            panic!("expected the callback to disconnect");
+        };
+        assert!(error.to_string().contains("callback disconnected"));
+        assert!(error.to_string().ends_with("latest failure"));
     }
 }
