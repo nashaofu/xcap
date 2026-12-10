@@ -19,13 +19,18 @@ use windows::{
             },
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-        System::{LibraryLoader::GetProcAddress, Threading::GetCurrentProcess},
+        System::{
+            LibraryLoader::GetProcAddress,
+            Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId},
+        },
         UI::{
             HiDpi::{
                 DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
                 PROCESS_PER_MONITOR_DPI_AWARE,
             },
-            WindowsAndMessaging::{GetClassNameW, GetDesktopWindow, GetWindowRect},
+            WindowsAndMessaging::{
+                GetClassNameW, GetDesktopWindow, GetWindowRect, GetWindowThreadProcessId,
+            },
         },
     },
     core::{HRESULT, s, w},
@@ -188,6 +193,15 @@ pub(super) fn capture_monitor(x: i32, y: i32, width: i32, height: i32) -> XCapRe
 }
 
 pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
+    let mut pid = 0;
+    let owner = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if owner == 0 {
+        return Err(windows::core::Error::from_thread().into());
+    }
+    // PrintWindow can wait on the window's UI thread while that thread waits
+    // for this capture. Use the existing DC copy path for these windows.
+    let allow_print_window =
+        pid != unsafe { GetCurrentProcessId() } || owner == unsafe { GetCurrentThreadId() };
     let is_dialog = unsafe {
         let mut class_name = [0u16; MAX_PATH as usize];
         let len = GetClassNameW(hwnd, &mut class_name) as usize;
@@ -197,7 +211,7 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
     };
     let bounds = || -> XCapResult<_> {
         // PrintWindow omits the invisible resize border for standard dialogs.
-        let outer = if is_dialog {
+        let outer = if is_dialog && allow_print_window {
             None
         } else {
             physical_window_rect(hwnd)?
@@ -222,7 +236,7 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
         let Some((visible, outer)) = bounds()? else {
             continue;
         };
-        let image = capture_window_bitmap(hwnd, visible, outer);
+        let image = capture_window_bitmap(hwnd, visible, outer, allow_print_window);
         if bounds()? == Some((visible, outer)) {
             return image;
         }
@@ -234,6 +248,7 @@ fn capture_window_bitmap(
     hwnd: HWND,
     window_bounds: RECT,
     window_rect: Option<RECT>,
+    allow_print_window: bool,
 ) -> XCapResult<RgbaImage> {
     let window_width = window_bounds.right - window_bounds.left;
     let window_height = window_bounds.bottom - window_bounds.top;
@@ -281,16 +296,21 @@ fn capture_window_bitmap(
 
         let mut is_success = false;
 
-        if get_os_major_version() >= 8 {
-            is_success = PrintWindow(hwnd, *scope_guard_hdc_mem, PRINT_WINDOW_FLAGS(2)).as_bool();
-        }
+        if allow_print_window {
+            if get_os_major_version() >= 8 {
+                is_success =
+                    PrintWindow(hwnd, *scope_guard_hdc_mem, PRINT_WINDOW_FLAGS(2)).as_bool();
+            }
 
-        if !is_success && DwmIsCompositionEnabled()?.as_bool() {
-            is_success = PrintWindow(hwnd, *scope_guard_hdc_mem, PRINT_WINDOW_FLAGS(0)).as_bool();
-        }
+            if !is_success && DwmIsCompositionEnabled()?.as_bool() {
+                is_success =
+                    PrintWindow(hwnd, *scope_guard_hdc_mem, PRINT_WINDOW_FLAGS(0)).as_bool();
+            }
 
-        if !is_success {
-            is_success = PrintWindow(hwnd, *scope_guard_hdc_mem, PRINT_WINDOW_FLAGS(4)).as_bool();
+            if !is_success {
+                is_success =
+                    PrintWindow(hwnd, *scope_guard_hdc_mem, PRINT_WINDOW_FLAGS(4)).as_bool();
+            }
         }
 
         if !is_success {
@@ -314,14 +334,19 @@ fn capture_window_bitmap(
 
         SelectObject(*scope_guard_hdc_mem, previous_object);
 
-        let image = to_rgba_image(
+        let mut image = to_rgba_image(
             *scope_guard_hdc_mem,
             *scope_guard_h_bitmap,
             bitmap_width,
             bitmap_height,
         )?;
 
-        let mut image = image;
+        if !allow_print_window {
+            // A 32-bit GDI DC copy supplies RGB pixels with an unused high byte.
+            for pixel in image.pixels_mut() {
+                pixel[3] = 255;
+            }
+        }
         if let Some(window_rect) = window_rect {
             let full_width = window_rect.right - window_rect.left;
             let full_height = window_rect.bottom - window_rect.top;
