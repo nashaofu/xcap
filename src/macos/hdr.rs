@@ -112,23 +112,8 @@ fn capture_impl<const PREVIEW: bool>(
             .find(|display| display.displayID() == display_id)
             .ok_or_else(|| XCapError::new("no shareable display with the requested id"))?
     };
-    let own_pid = std::process::id() as i32;
-    let excluded: Vec<_> = unsafe {
-        content
-            .windows()
-            .iter()
-            .filter(|window| window.isOnScreen())
-            .filter(|window| {
-                window
-                    .owningApplication()
-                    .is_some_and(|app| app.processID() == own_pid)
-            })
-            .collect()
-    };
-    let excluded = NSArray::from_retained_slice(&excluded);
     log::info!(
-        "xcap macOS HDR: display {display_id}, output={width}x{height}px preset=captureHDRScreenshotLocalDisplay excluded_own_windows={} showsCursor=false",
-        excluded.len()
+        "xcap macOS HDR: display {display_id}, output={width}x{height}px preset=captureHDRScreenshotLocalDisplay showsCursor=false"
     );
 
     let (tx, rx) = sync_channel::<Result<HdrDecode, XCapError>>(1);
@@ -172,7 +157,7 @@ fn capture_impl<const PREVIEW: bool>(
         let filter = SCContentFilter::initWithDisplay_excludingWindows(
             SCContentFilter::alloc(),
             &display,
-            &excluded,
+            &NSArray::new(),
         );
         let configuration = SCStreamConfiguration::streamConfigurationWithPreset(
             SCStreamConfigurationPreset::CaptureHDRScreenshotLocalDisplay,

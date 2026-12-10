@@ -12,12 +12,9 @@ use windows::{
             D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         },
         Dxgi::{
-            Common::{
-                DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
-                DXGI_MODE_ROTATION_ROTATE270,
-            },
-            DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
-            IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+            Common::DXGI_MODE_ROTATION, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+            DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput1,
+            IDXGIOutputDuplication, IDXGIResource,
         },
         Gdi::HMONITOR,
     },
@@ -239,7 +236,7 @@ fn run_sdr(
             source_texture.GetDesc(&mut source_texture_desc);
 
             let now = created.elapsed();
-            let (x, y, width, height) = sdr_crop(
+            let (x, y, width, height) = dxgi::surface_crop(
                 region,
                 source_texture_desc.Width,
                 source_texture_desc.Height,
@@ -269,73 +266,17 @@ fn run_sdr(
     Ok(())
 }
 
-/// Map a screen-space region into DXGI's unrotated duplication surface.
-fn sdr_crop(
-    region: Option<CaptureRegion>,
-    source_width: u32,
-    source_height: u32,
-    rotation: DXGI_MODE_ROTATION,
-) -> XCapResult<(u32, u32, u32, u32)> {
-    if source_width == 0 || source_height == 0 {
-        return Err(XCapError::new("DXGI returned an empty desktop frame"));
-    }
-    let Some(region) = region else {
-        return Ok((0, 0, source_width, source_height));
-    };
-    let quarter_turn = matches!(
-        rotation,
-        DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
-    );
-    let (screen_width, screen_height) = if quarter_turn {
-        (source_height, source_width)
-    } else {
-        (source_width, source_height)
-    };
-    let x = region.x.min(screen_width - 1);
-    let y = region.y.min(screen_height - 1);
-    let width = region.width.clamp(1, screen_width - x);
-    let height = region.height.clamp(1, screen_height - y);
-
-    Ok(match rotation {
-        DXGI_MODE_ROTATION_ROTATE90 => (y, screen_width - x - width, height, width),
-        DXGI_MODE_ROTATION_ROTATE180 => (
-            screen_width - x - width,
-            screen_height - y - height,
-            width,
-            height,
-        ),
-        DXGI_MODE_ROTATION_ROTATE270 => (screen_height - y - height, x, height, width),
-        _ => (x, y, width, height),
-    })
-}
-
-/// Rotate a cropped surface back to the display's screen orientation.
 fn orient_frame(
     mut frame: Frame,
     rotation: DXGI_MODE_ROTATION,
     buffer_pool: Option<&FrameBufferPool>,
 ) -> Frame {
-    let (width, height) = match rotation {
-        DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => (frame.height, frame.width),
-        DXGI_MODE_ROTATION_ROTATE180 => (frame.width, frame.height),
-        _ => return frame,
+    let Some((width, height)) = dxgi::rotated_size(frame.width, frame.height, rotation) else {
+        return frame;
     };
-    let source_width = frame.width as usize;
-    let source_height = frame.height as usize;
     let len = frame.raw.len();
     let mut raw = buffer_pool.map_or_else(|| Vec::with_capacity(len), |pool| pool.take(len));
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let (source_x, source_y) = match rotation {
-                DXGI_MODE_ROTATION_ROTATE90 => (y, source_height - 1 - x),
-                DXGI_MODE_ROTATION_ROTATE180 => (source_width - 1 - x, source_height - 1 - y),
-                DXGI_MODE_ROTATION_ROTATE270 => (source_width - 1 - y, x),
-                _ => unreachable!(),
-            };
-            let source = (source_y * source_width + source_x) * 4;
-            raw.extend_from_slice(&frame.raw[source..source + 4]);
-        }
-    }
+    dxgi::rotate_surface::<4>(&frame.raw, frame.width, frame.height, rotation, &mut raw);
     let old = std::mem::replace(&mut frame.raw, raw);
     if let Some(pool) = buffer_pool {
         pool.recycle(old);
@@ -345,27 +286,24 @@ fn orient_frame(
     frame
 }
 
-/// HDR frames arrive as scRGB and are already cropped by the D3D copy, so the
-/// only work between the desktop and the encoder is decoding half floats.
 fn run_hdr(
     session: dxgi::Session,
     gate: &DeliveryGate,
     region: Option<CaptureRegion>,
     created: Instant,
 ) -> XCapResult<()> {
-    let crop = region.map(|region| dxgi::Crop {
-        x: region.x,
-        y: region.y,
-        width: region.width,
-        height: region.height,
-    });
+    let mut last_frame_generation = None;
     while let Some(generation) = gate.wait_for_generation() {
-        let Some((image, acquired_at)) = session.grab(crop, Duration::from_millis(200))? else {
+        let needs_first_frame = last_frame_generation != Some(generation);
+        let Some((image, acquired_at)) =
+            session.grab(region, Duration::from_millis(200), needs_first_frame)?
+        else {
             continue;
         };
         let captured_at = acquired_at.saturating_duration_since(created);
         let frame = Frame::new_hdr(image.width(), image.height(), image, captured_at);
         gate.deliver(generation, frame);
+        last_frame_generation = Some(generation);
     }
     Ok(())
 }
@@ -373,7 +311,10 @@ fn run_hdr(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+        DXGI_MODE_ROTATION_ROTATE270,
+    };
 
     fn region() -> CaptureRegion {
         CaptureRegion {
@@ -387,19 +328,19 @@ mod tests {
     #[test]
     fn screen_regions_map_into_unrotated_surfaces() {
         assert_eq!(
-            sdr_crop(Some(region()), 1920, 1080, DXGI_MODE_ROTATION_IDENTITY).unwrap(),
+            dxgi::surface_crop(Some(region()), 1920, 1080, DXGI_MODE_ROTATION_IDENTITY).unwrap(),
             (100, 50, 200, 100)
         );
         assert_eq!(
-            sdr_crop(Some(region()), 1920, 1080, DXGI_MODE_ROTATION_ROTATE90).unwrap(),
+            dxgi::surface_crop(Some(region()), 1920, 1080, DXGI_MODE_ROTATION_ROTATE90).unwrap(),
             (50, 780, 100, 200)
         );
         assert_eq!(
-            sdr_crop(Some(region()), 1920, 1080, DXGI_MODE_ROTATION_ROTATE180).unwrap(),
+            dxgi::surface_crop(Some(region()), 1920, 1080, DXGI_MODE_ROTATION_ROTATE180).unwrap(),
             (1620, 930, 200, 100)
         );
         assert_eq!(
-            sdr_crop(Some(region()), 1920, 1080, DXGI_MODE_ROTATION_ROTATE270).unwrap(),
+            dxgi::surface_crop(Some(region()), 1920, 1080, DXGI_MODE_ROTATION_ROTATE270).unwrap(),
             (1770, 100, 100, 200)
         );
     }
@@ -492,7 +433,8 @@ mod tests {
                         width: 1,
                         height: 1,
                     };
-                    let rect = sdr_crop(Some(region), full.width, full.height, rotation).unwrap();
+                    let rect = dxgi::surface_crop(Some(region), full.width, full.height, rotation)
+                        .unwrap();
                     let oriented_crop = orient_frame(crop_surface(rect), rotation, None);
                     let expected = ((sy * oriented_full.width + sx) * 4) as usize;
                     assert_eq!(

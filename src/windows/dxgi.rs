@@ -31,8 +31,9 @@ use windows::{
             Dxgi::Common::{
                 DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
                 DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT,
-                DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
+                DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
+                DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+                DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
             },
             Dxgi::{
                 CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
@@ -48,6 +49,7 @@ use windows::{
 use crate::{
     HdrImage,
     error::{XCapError, XCapResult},
+    video_recorder::CaptureRegion,
 };
 
 /// How long a frame may take before the display counts as asleep.
@@ -69,6 +71,7 @@ pub(super) struct Session {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
+    rotation: DXGI_MODE_ROTATION,
     sdr_white_nits: f32,
     buffers: std::sync::Arc<Mutex<Buffers>>,
 }
@@ -77,6 +80,7 @@ pub(super) struct Session {
 struct Buffers {
     staging: Option<Staging>,
     raw: Vec<u8>,
+    rotated: Vec<u8>,
 }
 
 struct Staging {
@@ -105,14 +109,21 @@ enum ReadOutcome {
     Timeout,
 }
 
-/// Sub-rectangle of the desktop to copy, in physical pixels.
-#[cfg_attr(feature = "wgc", allow(dead_code))]
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Crop {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
+#[derive(Clone, Copy)]
+enum CaptureKind {
+    Screenshot,
+    Recording { needs_first_frame: bool },
+}
+
+impl CaptureKind {
+    fn skips_pointer_update(self, last_present_time: i64) -> bool {
+        matches!(
+            self,
+            Self::Recording {
+                needs_first_frame: false
+            }
+        ) && last_present_time == 0
+    }
 }
 
 pub(super) fn capture_monitor_with_preview(h_monitor: HMONITOR) -> XCapResult<crate::HdrCapture> {
@@ -183,27 +194,14 @@ impl Session {
         log::info!("xcap Windows HDR: accepted desktop duplication format={format_choice}");
         let duplication = duplication.ok_or(XCapError::NotSupported)?;
 
-        let desc = unsafe { duplication.GetDesc() };
-        // AcquireNextFrame always returns the unrotated surface with the
-        // desktop image rotated inside it, so a rotated display cannot map
-        // screen-space coordinates directly. GDI handles rotation for SDR.
-        if !matches!(
-            desc.Rotation,
-            DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
-        ) {
-            log::info!(
-                "xcap Windows HDR: rotated desktop {:?} -> NotSupported",
-                desc.Rotation
-            );
-            return Err(XCapError::NotSupported);
-        }
-
+        let rotation = unsafe { duplication.GetDesc().Rotation };
         let white = sdr_white_nits(h_monitor);
         log::info!("xcap Windows HDR: session ready, sdr_white_nits={white}");
         Ok(Self {
             device,
             context,
             duplication,
+            rotation,
             sdr_white_nits: white,
             buffers: std::sync::Arc::new(Mutex::new(Buffers::default())),
         })
@@ -226,13 +224,13 @@ impl Session {
                     "DXGI timed out waiting for an HDR desktop frame",
                 ));
             }
-            match self.read_frame(&mut buffers, None, remaining, true)? {
+            match self.read_frame(&mut buffers, None, remaining, CaptureKind::Screenshot)? {
                 ReadOutcome::Frame {
                     width,
                     height,
                     format,
                     ..
-                } => return self.decode_frame(&buffers.raw, width, height, format),
+                } => return self.decode_frame(&mut buffers, width, height, format),
                 ReadOutcome::Empty => continue,
                 ReadOutcome::Timeout => {
                     return Err(XCapError::new(
@@ -248,25 +246,28 @@ impl Session {
     ///
     /// Returns the decoded image together with the [`Instant`] captured right
     /// after `AcquireNextFrame` succeeded. `Ok(None)` means nothing arrived
-    /// within `timeout`.
+    /// within `timeout`. A pointer-only update can supply the first frame of
+    /// a recording session when the desktop is static.
     #[cfg_attr(feature = "wgc", allow(dead_code))]
     pub(super) fn grab(
         &self,
-        crop: Option<Crop>,
+        crop: Option<CaptureRegion>,
         timeout: Duration,
+        needs_first_frame: bool,
     ) -> XCapResult<Option<(HdrImage, Instant)>> {
         let mut buffers = self
             .buffers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match self.read_frame(&mut buffers, crop, timeout, false)? {
+        let kind = CaptureKind::Recording { needs_first_frame };
+        match self.read_frame(&mut buffers, crop, timeout, kind)? {
             ReadOutcome::Frame {
                 width,
                 height,
                 format,
                 acquired_at,
             } => Ok(Some((
-                self.decode_frame(&buffers.raw, width, height, format)?,
+                self.decode_frame(&mut buffers, width, height, format)?,
                 acquired_at,
             ))),
             ReadOutcome::Empty | ReadOutcome::Timeout => Ok(None),
@@ -275,40 +276,55 @@ impl Session {
 
     fn decode_frame(
         &self,
-        raw: &[u8],
+        buffers: &mut Buffers,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
     ) -> XCapResult<HdrImage> {
-        let image = match mode_for_format(format) {
-            Some(HdrMode::Float) => {
+        let mode = mode_for_format(format).ok_or(XCapError::NotSupported)?;
+        let (raw, width, height) = match rotated_size(width, height, self.rotation) {
+            Some((oriented_width, oriented_height)) => {
+                buffers.rotated.clear();
+                match mode {
+                    HdrMode::Float => rotate_surface::<8>(
+                        &buffers.raw,
+                        width,
+                        height,
+                        self.rotation,
+                        &mut buffers.rotated,
+                    ),
+                    HdrMode::Pq => rotate_surface::<4>(
+                        &buffers.raw,
+                        width,
+                        height,
+                        self.rotation,
+                        &mut buffers.rotated,
+                    ),
+                }
+                (&buffers.rotated, oriented_width, oriented_height)
+            }
+            None => (&buffers.raw, width, height),
+        };
+        let image = match mode {
+            HdrMode::Float => {
                 log::debug!("xcap Windows HDR: decoding frame as scRGB float");
                 float_to_scrgb(raw, width, height)?
             }
-            Some(HdrMode::Pq) => {
+            HdrMode::Pq => {
                 log::debug!("xcap Windows HDR: decoding frame as HDR10 PQ 10-bit");
                 pq_to_scrgb(raw, width, height)?
-            }
-            None => {
-                return Err(XCapError::new(format!(
-                    "DXGI returned an unsupported desktop frame format {format:?}"
-                )));
             }
         };
         image.try_with_sdr_white(self.sdr_white_nits)
     }
 
     /// Acquire one desktop frame as tightly packed rows.
-    ///
-    /// When `reject_all_zero` is set, an all-zero buffer returns
-    /// [`ReadOutcome::Empty`] because some drivers hand back an uninitialised
-    /// buffer on the first frame after `DuplicateOutput1`.
     fn read_frame(
         &self,
         buffers: &mut Buffers,
-        crop: Option<Crop>,
+        crop: Option<CaptureRegion>,
         timeout: Duration,
-        reject_all_zero: bool,
+        kind: CaptureKind,
     ) -> XCapResult<ReadOutcome> {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -333,25 +349,18 @@ impl Session {
                 let _ = self.duplication.ReleaseFrame();
             }
 
+            if kind.skips_pointer_update(frame_info.LastPresentTime) {
+                return Ok(ReadOutcome::Empty);
+            }
+
             let frame = resource
                 .ok_or_else(|| XCapError::new("AcquireNextFrame returned no resource"))?
                 .cast::<ID3D11Texture2D>()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             frame.GetDesc(&mut desc);
             let (source_width, source_height) = (desc.Width, desc.Height);
-            if source_width == 0 || source_height == 0 {
-                return Err(XCapError::new("DXGI returned an empty desktop frame"));
-            }
-            let (x, y, width, height) = match crop {
-                Some(crop) => {
-                    let x = crop.x.min(source_width - 1);
-                    let y = crop.y.min(source_height - 1);
-                    let width = crop.width.clamp(1, source_width - x);
-                    let height = crop.height.clamp(1, source_height - y);
-                    (x, y, width, height)
-                }
-                None => (0, 0, source_width, source_height),
-            };
+            let (x, y, width, height) =
+                surface_crop(crop, source_width, source_height, self.rotation)?;
             // The decoder follows the frame DXGI actually delivers: the
             // requested format list is only a preference, and the desktop
             // duplication description reports the display mode, not the
@@ -435,7 +444,9 @@ impl Session {
                     row_bytes,
                 );
             }
-            if reject_all_zero && buffers.raw.iter().all(|&byte| byte == 0) {
+            // Some drivers hand back an uninitialized buffer on the first grab.
+            if matches!(kind, CaptureKind::Screenshot) && buffers.raw.iter().all(|&byte| byte == 0)
+            {
                 return Ok(ReadOutcome::Empty);
             }
             Ok(ReadOutcome::Frame {
@@ -471,6 +482,84 @@ impl Session {
         let mut texture = None;
         unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
         texture.ok_or_else(|| XCapError::new("CreateTexture2D returned no texture"))
+    }
+}
+
+/// Map a screen-space region into DXGI's unrotated duplication surface.
+pub(super) fn surface_crop(
+    region: Option<CaptureRegion>,
+    source_width: u32,
+    source_height: u32,
+    rotation: DXGI_MODE_ROTATION,
+) -> XCapResult<(u32, u32, u32, u32)> {
+    if source_width == 0 || source_height == 0 {
+        return Err(XCapError::new("DXGI returned an empty desktop frame"));
+    }
+    let Some(region) = region else {
+        return Ok((0, 0, source_width, source_height));
+    };
+    let quarter_turn = matches!(
+        rotation,
+        DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
+    );
+    let (screen_width, screen_height) = if quarter_turn {
+        (source_height, source_width)
+    } else {
+        (source_width, source_height)
+    };
+    let x = region.x.min(screen_width - 1);
+    let y = region.y.min(screen_height - 1);
+    let width = region.width.clamp(1, screen_width - x);
+    let height = region.height.clamp(1, screen_height - y);
+
+    Ok(match rotation {
+        DXGI_MODE_ROTATION_ROTATE90 => (y, screen_width - x - width, height, width),
+        DXGI_MODE_ROTATION_ROTATE180 => (
+            screen_width - x - width,
+            screen_height - y - height,
+            width,
+            height,
+        ),
+        DXGI_MODE_ROTATION_ROTATE270 => (screen_height - y - height, x, height, width),
+        _ => (x, y, width, height),
+    })
+}
+
+pub(super) fn rotated_size(
+    width: u32,
+    height: u32,
+    rotation: DXGI_MODE_ROTATION,
+) -> Option<(u32, u32)> {
+    match rotation {
+        DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => Some((height, width)),
+        DXGI_MODE_ROTATION_ROTATE180 => Some((width, height)),
+        _ => None,
+    }
+}
+
+/// Append packed pixels in screen orientation. Call only for rotated surfaces.
+pub(super) fn rotate_surface<const BYTES_PER_PIXEL: usize>(
+    source: &[u8],
+    source_width: u32,
+    source_height: u32,
+    rotation: DXGI_MODE_ROTATION,
+    output: &mut Vec<u8>,
+) {
+    let (width, height) =
+        rotated_size(source_width, source_height, rotation).expect("non-identity rotation");
+    let (source_width, source_height) = (source_width as usize, source_height as usize);
+    output.reserve(source.len());
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let (source_x, source_y) = match rotation {
+                DXGI_MODE_ROTATION_ROTATE90 => (y, source_height - 1 - x),
+                DXGI_MODE_ROTATION_ROTATE180 => (source_width - 1 - x, source_height - 1 - y),
+                DXGI_MODE_ROTATION_ROTATE270 => (source_width - 1 - y, x),
+                _ => unreachable!(),
+            };
+            let offset = (source_y * source_width + source_x) * BYTES_PER_PIXEL;
+            output.extend_from_slice(&source[offset..offset + BYTES_PER_PIXEL]);
+        }
     }
 }
 
@@ -714,6 +803,21 @@ mod tests {
     }
 
     #[test]
+    fn pointer_update_can_supply_the_first_recording_frame() {
+        let waiting_for_first = CaptureKind::Recording {
+            needs_first_frame: true,
+        };
+        let already_delivered = CaptureKind::Recording {
+            needs_first_frame: false,
+        };
+
+        assert!(!waiting_for_first.skips_pointer_update(0));
+        assert!(already_delivered.skips_pointer_update(0));
+        assert!(!already_delivered.skips_pointer_update(1));
+        assert!(!CaptureKind::Screenshot.skips_pointer_update(0));
+    }
+
+    #[test]
     fn only_supported_hdr_encodings_are_hdr() {
         assert!(is_hdr_color_space(Some(
             DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
@@ -752,6 +856,31 @@ mod tests {
         let image = float_to_scrgb(&raw, 1, 1).unwrap();
         assert_eq!(image.pixel_f32(0, 0), [1.0, 2.0, 4.0]);
         assert_eq!(image.reference_white_nits(), 80.0);
+    }
+
+    #[test]
+    fn rotated_float_surface_preserves_pixel_channels() {
+        let source: Vec<u8> = (0..6)
+            .flat_map(|pixel| {
+                let red = pixel as f32;
+                [red, red + 8.0, red + 16.0, 1.0]
+            })
+            .flat_map(half)
+            .collect();
+        let mut rotated = Vec::new();
+        let rotation = DXGI_MODE_ROTATION_ROTATE90;
+        rotate_surface::<8>(&source, 2, 3, rotation, &mut rotated);
+        let (width, height) = rotated_size(2, 3, rotation).unwrap();
+        let image = float_to_scrgb(&rotated, width, height).unwrap();
+
+        assert_eq!((image.width(), image.height()), (3, 2));
+        for (index, red) in [4.0, 2.0, 0.0, 5.0, 3.0, 1.0].into_iter().enumerate() {
+            let index = index as u32;
+            assert_eq!(
+                image.pixel_f32(index % width, index / width),
+                [red, red + 8.0, red + 16.0]
+            );
+        }
     }
 
     #[test]
