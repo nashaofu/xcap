@@ -11,7 +11,10 @@ use std::time::Duration;
 use block2::RcBlock;
 use image::RgbaImage;
 use objc2::{AnyThread, rc::Retained};
-use objc2_core_graphics::{CGColorSpace, CGDataProvider, CGDirectDisplayID, CGImage};
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorSpace, CGDataProvider, CGDirectDisplayID, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGImageComponentInfo, CGImagePixelFormatInfo,
+};
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
@@ -180,7 +183,64 @@ fn capture_impl<const PREVIEW: bool>(
     }
 }
 
-/// Decode the RGhA half-float screenshot, optionally producing SDR previews in the same pass.
+#[derive(Clone, Copy)]
+struct HalfFloatLayout {
+    rgb_offset: usize,
+    big_endian: bool,
+    premultiplied: bool,
+}
+
+impl HalfFloatLayout {
+    fn from_bitmap_info(info: CGBitmapInfo) -> Result<Self, String> {
+        let unsupported = || {
+            format!(
+                "unsupported HDR screenshot bitmap layout: {:#010x}",
+                info.bits()
+            )
+        };
+        if (info & CGBitmapInfo::ComponentInfoMask).bits() != CGImageComponentInfo::Float.0
+            || (info & CGBitmapInfo::PixelFormatInfoMask).bits() != CGImagePixelFormatInfo::Packed.0
+        {
+            return Err(unsupported());
+        }
+
+        let alpha = CGImageAlphaInfo((info & CGBitmapInfo::AlphaInfoMask).bits());
+        let rgb_offset = match alpha {
+            CGImageAlphaInfo::PremultipliedLast
+            | CGImageAlphaInfo::Last
+            | CGImageAlphaInfo::NoneSkipLast => 0,
+            CGImageAlphaInfo::PremultipliedFirst
+            | CGImageAlphaInfo::First
+            | CGImageAlphaInfo::NoneSkipFirst => 2,
+            _ => return Err(unsupported()),
+        };
+        let big_endian = match CGImageByteOrderInfo((info & CGBitmapInfo::ByteOrderInfoMask).bits())
+        {
+            CGImageByteOrderInfo::Order16Little => false,
+            CGImageByteOrderInfo::Order16Big => true,
+            _ => return Err(unsupported()),
+        };
+        Ok(Self {
+            rgb_offset,
+            big_endian,
+            premultiplied: matches!(
+                alpha,
+                CGImageAlphaInfo::PremultipliedFirst | CGImageAlphaInfo::PremultipliedLast
+            ),
+        })
+    }
+
+    fn read_sample(self, pixel: &[u8; 8], offset: usize) -> u16 {
+        let bytes = [pixel[offset], pixel[offset + 1]];
+        if self.big_endian {
+            u16::from_be_bytes(bytes)
+        } else {
+            u16::from_le_bytes(bytes)
+        }
+    }
+}
+
+/// Decode a half-float screenshot, optionally producing SDR previews in the same pass.
 fn hdr_from_cg_image<const PREVIEW: bool>(image: &CGImage) -> Result<HdrDecode, String> {
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
@@ -195,6 +255,7 @@ fn hdr_from_cg_image<const PREVIEW: bool>(image: &CGImage) -> Result<HdrDecode, 
             "unexpected HDR screenshot layout: {bits_per_component} bits per component, {bits_per_pixel} bits per pixel"
         ));
     }
+    let layout = HalfFloatLayout::from_bitmap_info(CGImage::bitmap_info(Some(image)))?;
     let Some(row_bytes) = width.checked_mul(8) else {
         return Err(format!("HDR screenshot width {width} overflows row size"));
     };
@@ -230,7 +291,7 @@ fn hdr_from_cg_image<const PREVIEW: bool>(image: &CGImage) -> Result<HdrDecode, 
     let srgb_lut =
         (!is_linear(CGImage::color_space(Some(image)).as_deref())).then(srgb_to_linear_lut);
 
-    convert_pixels::<PREVIEW>(raw, stride, width, height, srgb_lut)
+    convert_pixels::<PREVIEW>(raw, stride, width, height, layout, srgb_lut)
 }
 
 fn convert_pixels<const PREVIEW: bool>(
@@ -238,6 +299,7 @@ fn convert_pixels<const PREVIEW: bool>(
     stride: usize,
     width: usize,
     height: usize,
+    layout: HalfFloatLayout,
     srgb_lut: Option<&[u16; 65_536]>,
 ) -> Result<HdrDecode, String> {
     let width_u32 =
@@ -280,7 +342,7 @@ fn convert_pixels<const PREVIEW: bool>(
         .min(height);
     let has_highlights = if threads <= 1 || pixel_bytes < 1024 * 1024 {
         convert_band::<PREVIEW>(
-            src, stride, width, 0, height, srgb_lut, &mut hdr, &mut rgba, &mut bgra,
+            src, stride, width, 0, height, layout, srgb_lut, &mut hdr, &mut rgba, &mut bgra,
         )
     } else {
         let rows_per_band = height.div_ceil(threads);
@@ -309,6 +371,7 @@ fn convert_pixels<const PREVIEW: bool>(
                         width,
                         band_first_row,
                         hdr_band.len() / hdr_row_bytes,
+                        layout,
                         srgb_lut,
                         hdr_band,
                         rgba_band,
@@ -349,6 +412,7 @@ fn convert_band<const PREVIEW: bool>(
     width: usize,
     first_row: usize,
     rows: usize,
+    layout: HalfFloatLayout,
     srgb_lut: Option<&[u16; 65_536]>,
     hdr: &mut [u8],
     rgba: &mut [u8],
@@ -363,11 +427,27 @@ fn convert_band<const PREVIEW: bool>(
             let hdr_at = (row * width + x) * 6;
             let preview_at = (row * width + x) * 4;
             let mut rgb = [0u8; 3];
+            let alpha = if layout.premultiplied {
+                let alpha_offset = if layout.rgb_offset == 0 { 6 } else { 0 };
+                f16_to_f32(layout.read_sample(pixel, alpha_offset))
+            } else {
+                1.0
+            };
             for (channel, out) in rgb.iter_mut().enumerate() {
-                let bits = u16::from_le_bytes([pixel[channel * 2], pixel[channel * 2 + 1]]);
-                let linear = match srgb_lut {
-                    Some(lut) => lut[bits as usize],
-                    None => bits,
+                let bits = layout.read_sample(pixel, layout.rgb_offset + channel * 2);
+                let linear = if alpha == 1.0 {
+                    srgb_lut.map_or(bits, |lut| lut[bits as usize])
+                } else if alpha > 0.0 {
+                    // Undo premultiplication before applying the transfer function.
+                    let value = f16_to_f32(bits) / alpha;
+                    f32_to_f16_bits(if srgb_lut.is_some() {
+                        srgb_to_linear(value)
+                    } else {
+                        value
+                    })
+                } else {
+                    // Transparent pixels have no RGB.
+                    0
                 };
                 hdr[hdr_at + channel * 2] = linear as u8;
                 hdr[hdr_at + channel * 2 + 1] = (linear >> 8) as u8;
@@ -425,8 +505,117 @@ fn srgb_to_linear(value: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{convert_band, convert_pixels, srgb_to_linear, srgb_to_linear_lut};
+    use super::*;
     use crate::hdr_image::f32_to_f16_bits;
+
+    const RGBA_LE: HalfFloatLayout = HalfFloatLayout {
+        rgb_offset: 0,
+        big_endian: false,
+        premultiplied: false,
+    };
+
+    #[test]
+    fn decodes_half_float_bitmap_channel_and_byte_order() {
+        let samples = [2.0, 0.5, -0.25];
+        for (alpha, order, rgb, big_endian) in [
+            (
+                CGImageAlphaInfo::Last,
+                CGImageByteOrderInfo::Order16Little,
+                [2.0, 0.5, -0.25, 1.0],
+                false,
+            ),
+            (
+                CGImageAlphaInfo::First,
+                CGImageByteOrderInfo::Order16Big,
+                [1.0, 2.0, 0.5, -0.25],
+                true,
+            ),
+        ] {
+            let info =
+                CGBitmapInfo::from_bits_retain(CGImageComponentInfo::Float.0 | alpha.0 | order.0);
+            let layout = HalfFloatLayout::from_bitmap_info(info).unwrap();
+            let raw: Vec<u8> = rgb
+                .into_iter()
+                .flat_map(|value| {
+                    let bits = f32_to_f16_bits(value);
+                    if big_endian {
+                        bits.to_be_bytes()
+                    } else {
+                        bits.to_le_bytes()
+                    }
+                })
+                .collect();
+            let decoded = convert_pixels::<true>(&raw, 8, 1, 1, layout, None).unwrap();
+            assert_eq!(decoded.hdr.pixel_f32(0, 0), samples);
+            assert!(decoded.has_highlights);
+            let rgba = decoded.hdr.to_sdr();
+            assert_eq!(decoded.rgba.unwrap(), rgba);
+            let [r, g, b, a] = rgba.get_pixel(0, 0).0;
+            assert_eq!(decoded.bgra.unwrap(), [b, g, r, a]);
+        }
+    }
+
+    #[test]
+    fn premultiplied_screenshot_restores_rgb_before_making_opaque_previews() {
+        for (alpha, pixels) in [
+            (
+                CGImageAlphaInfo::PremultipliedFirst,
+                [0.5, 1.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                CGImageAlphaInfo::PremultipliedLast,
+                [1.0, 0.25, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0],
+            ),
+        ] {
+            let info = CGBitmapInfo::from_bits_retain(
+                CGImageComponentInfo::Float.0 | alpha.0 | CGImageByteOrderInfo::Order16Little.0,
+            );
+            let layout = HalfFloatLayout::from_bitmap_info(info).unwrap();
+            let raw: Vec<u8> = pixels
+                .into_iter()
+                .flat_map(|sample| f32_to_f16_bits(sample).to_le_bytes())
+                .collect();
+            for lut in [None, Some(srgb_to_linear_lut())] {
+                let decoded = convert_pixels::<true>(&raw, 16, 2, 1, layout, lut).unwrap();
+                let expected = [2.0, 0.5, 0.0].map(|sample| {
+                    let value = if lut.is_some() {
+                        srgb_to_linear(sample)
+                    } else {
+                        sample
+                    };
+                    f16_to_f32(f32_to_f16_bits(value))
+                });
+                assert_eq!(decoded.hdr.pixel_f32(0, 0), expected);
+                assert_eq!(decoded.hdr.pixel_f32(1, 0), [0.0; 3]);
+                assert!(decoded.has_highlights);
+                assert_eq!(decoded.rgba.unwrap(), decoded.hdr.to_sdr());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_integer_and_unsupported_half_float_bitmap_layouts() {
+        for (component, alpha, order) in [
+            (
+                CGImageComponentInfo::Integer,
+                CGImageAlphaInfo::Last,
+                CGImageByteOrderInfo::Order16Little,
+            ),
+            (
+                CGImageComponentInfo::Float,
+                CGImageAlphaInfo::Last,
+                CGImageByteOrderInfo::Order32Little,
+            ),
+            (
+                CGImageComponentInfo::Float,
+                CGImageAlphaInfo::Only,
+                CGImageByteOrderInfo::Order16Little,
+            ),
+        ] {
+            let info = CGBitmapInfo::from_bits_retain(component.0 | alpha.0 | order.0);
+            assert!(HalfFloatLayout::from_bitmap_info(info).is_err());
+        }
+    }
 
     fn write_source(src: &mut [u8], stride: usize, width: usize, values: &[[[f32; 3]; 2]]) {
         for (y, row) in values.iter().enumerate() {
@@ -456,8 +645,9 @@ mod tests {
             let mut rgba = vec![0u8; 2 * 2 * 4];
             let mut bgra = vec![0u8; 2 * 2 * 4];
             let lut = (!linear).then(srgb_to_linear_lut);
-            let highlights =
-                convert_band::<true>(&src, stride, 2, 0, 2, lut, &mut hdr, &mut rgba, &mut bgra);
+            let highlights = convert_band::<true>(
+                &src, stride, 2, 0, 2, RGBA_LE, lut, &mut hdr, &mut rgba, &mut bgra,
+            );
             let image = crate::HdrImage::try_new(2, 2, hdr, 203.0).unwrap();
             assert_eq!(highlights, image.has_highlights());
             assert!(highlights);
@@ -499,6 +689,7 @@ mod tests {
             2,
             1,
             1,
+            RGBA_LE,
             Some(srgb_to_linear_lut()),
             &mut hdr,
             &mut rgba,
@@ -521,7 +712,8 @@ mod tests {
         let mut src = vec![0xaa; stride * 2];
         write_source(&mut src, stride, 2, &values);
         let decoded =
-            convert_pixels::<false>(&src, stride, 2, 2, Some(srgb_to_linear_lut())).unwrap();
+            convert_pixels::<false>(&src, stride, 2, 2, RGBA_LE, Some(srgb_to_linear_lut()))
+                .unwrap();
         assert!(decoded.rgba.is_none());
         assert!(decoded.bgra.is_none());
         assert!(decoded.has_highlights);
@@ -541,7 +733,7 @@ mod tests {
         let stride = 20;
         let mut src = vec![0xaa; stride * 2];
         write_source(&mut src, stride, 2, &values);
-        let decoded = convert_pixels::<false>(&src, stride, 2, 2, None).unwrap();
+        let decoded = convert_pixels::<false>(&src, stride, 2, 2, RGBA_LE, None).unwrap();
         assert!(!decoded.has_highlights);
         assert_eq!(decoded.has_highlights, decoded.hdr.has_highlights());
     }
@@ -574,8 +766,8 @@ mod tests {
             }
         }
 
-        let fused = convert_pixels::<true>(&src, stride, width, height, None).unwrap();
-        let hdr_only = convert_pixels::<false>(&src, stride, width, height, None).unwrap();
+        let fused = convert_pixels::<true>(&src, stride, width, height, RGBA_LE, None).unwrap();
+        let hdr_only = convert_pixels::<false>(&src, stride, width, height, RGBA_LE, None).unwrap();
         assert!(fused.has_highlights);
         assert_eq!(fused.has_highlights, hdr_only.has_highlights);
         assert_eq!(fused.hdr.as_bytes(), hdr_only.hdr.as_bytes());
@@ -586,7 +778,7 @@ mod tests {
         let mut rgba = vec![0u8; width * height * 4];
         let mut bgra = vec![0u8; width * height * 4];
         let highlights = convert_band::<true>(
-            &src, stride, width, 0, height, None, &mut hdr, &mut rgba, &mut bgra,
+            &src, stride, width, 0, height, RGBA_LE, None, &mut hdr, &mut rgba, &mut bgra,
         );
         let serial = crate::HdrImage::try_new(width as u32, height as u32, hdr, 203.0).unwrap();
         assert_eq!(fused.has_highlights, highlights);

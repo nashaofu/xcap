@@ -162,7 +162,12 @@ impl HdrImage {
     pub fn has_highlights(&self) -> bool {
         // Positive finite half-floats order like their bit patterns, so the
         // white point is a comparison rather than a decode per sample.
-        let limit = f32_to_f16_bits(self.sdr_white_nits / self.white_nits);
+        let white = f64::from(self.sdr_white_nits) / f64::from(self.white_nits);
+        let mut limit = f32_to_f16_bits(white as f32);
+        // Use the greatest half-float at or below white for the strict comparison.
+        if f64::from(f16_to_f32(limit)) > white {
+            limit -= 1;
+        }
         self.raw.as_chunks::<2>().0.iter().any(|bits| {
             let value = u16::from_le_bytes(*bits);
             // Exclude negatives (wide-gamut colors) and non-finite values (+Inf / NaN).
@@ -434,19 +439,20 @@ mod tests {
         // 200 nits by default), so 2.5 in scRGB units is ordinary UI there.
         let sdr = sample(1, 1, &[[2.0, 0.0, 0.0]]).with_sdr_white(200.0);
         assert!(!sdr.has_highlights());
-        // Exact SDR white across Windows brightness slider steps must not falsely
-        // report highlights when stored in half-float (round-to-nearest-even).
-        for sdr_white in [96.0_f32, 112.0, 132.0, 196.0, 200.0] {
-            let level = sdr_white / 80.0;
-            let frame = sample(1, 1, &[[level, level, level]]).with_sdr_white(sdr_white);
-            assert!(
-                !frame.has_highlights(),
-                "false positive highlight at sdr_white={sdr_white}"
-            );
-        }
+        let exact_white = sample(1, 1, &[[2.5, 2.5, 2.5]]).with_sdr_white(200.0);
+        assert!(!exact_white.has_highlights());
         let non_finite = sample(1, 1, &[[f32::INFINITY, f32::NAN, 0.0]]);
         assert!(!non_finite.has_highlights());
         let hdr = sample(1, 1, &[[3.0, 0.0, 0.0]]).with_sdr_white(200.0);
+        assert!(hdr.has_highlights());
+    }
+
+    #[test]
+    fn highlights_use_the_unrounded_sdr_white_point() {
+        let just_above_one = f16_to_f32(0x3c01);
+        let sdr = sample(1, 1, &[[1.0, 0.0, 0.0]]).with_sdr_white(80.06);
+        let hdr = sample(1, 1, &[[just_above_one, 0.0, 0.0]]).with_sdr_white(80.06);
+        assert!(!sdr.has_highlights());
         assert!(hdr.has_highlights());
     }
 

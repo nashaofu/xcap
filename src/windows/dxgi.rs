@@ -31,9 +31,9 @@ use windows::{
             Dxgi::Common::{
                 DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
                 DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT,
-                DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
-                DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
-                DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+                DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90,
+                DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
             },
             Dxgi::{
                 CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
@@ -152,47 +152,30 @@ impl Session {
         let context = unsafe { device.GetImmediateContext() }?;
         let dxgi_device = device.cast::<IDXGIDevice>()?;
 
-        // Prefer scRGB, fall back to HDR10 (10-bit panels / some drivers), and
-        // give up to GDI when neither is accepted. The list is only a
-        // preference: DXGI converts the desktop into one of the requested
-        // formats, so the actual encoding is read back from the description.
-        let output5 = output.cast::<IDXGIOutput5>().ok();
-        let mut duplication = None;
-        let mut format_choice = "none";
-        if let Some(output5) = output5 {
-            unsafe {
-                match output5.DuplicateOutput1(&dxgi_device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT]) {
-                    Ok(dup) => {
-                        duplication = Some(dup);
-                        format_choice = "R16G16B16A16_FLOAT (scRGB)";
-                    }
-                    Err(err) => {
-                        log::debug!("xcap Windows HDR: scRGB DuplicateOutput1 failed: {err}");
-                        if color_space == Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-                            match output5.DuplicateOutput1(
-                                &dxgi_device,
-                                0,
-                                &[DXGI_FORMAT_R10G10B10A2_UNORM],
-                            ) {
-                                Ok(dup) => {
-                                    duplication = Some(dup);
-                                    format_choice = "R10G10B10A2_UNORM (HDR10 PQ)";
-                                }
-                                Err(pq_err) => {
-                                    log::debug!(
-                                        "xcap Windows HDR: HDR10 PQ DuplicateOutput1 failed: {pq_err}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            log::info!("xcap Windows HDR: IDXGIOutput5 unavailable (no DuplicateOutput1)");
-        }
-        log::info!("xcap Windows HDR: accepted desktop duplication format={format_choice}");
-        let duplication = duplication.ok_or(XCapError::NotSupported)?;
+        // Include the native HDR10 format on PQ outputs so DXGI can preserve
+        // it. BGRA remains available for SDR textures in either mode.
+        let formats: &[DXGI_FORMAT] =
+            if color_space == Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                &[
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                ]
+            } else {
+                &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM]
+            };
+        let output5 = output.cast::<IDXGIOutput5>().map_err(|err| {
+            log::info!("xcap Windows HDR: IDXGIOutput5 unavailable: {err}");
+            XCapError::NotSupported
+        })?;
+        let duplication =
+            unsafe { output5.DuplicateOutput1(&dxgi_device, 0, formats) }.map_err(|err| {
+                log::debug!("xcap Windows HDR: DuplicateOutput1 failed for {formats:?}: {err}");
+                XCapError::NotSupported
+            })?;
+        log::info!(
+            "xcap Windows HDR: desktop duplication created with supported formats={formats:?}"
+        );
 
         let rotation = unsafe { duplication.GetDesc().Rotation };
         let white = sdr_white_nits(h_monitor);
@@ -791,7 +774,6 @@ mod tests {
     use crate::hdr_image::f32_to_f16_bits;
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020,
-        DXGI_FORMAT_B8G8R8A8_UNORM,
     };
 
     fn half(value: f32) -> [u8; 2] {
