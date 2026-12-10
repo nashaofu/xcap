@@ -145,26 +145,45 @@ fn main() {
 
 -   Screen Record with Options (macOS / Windows)
 
-Both recorder constructors return an `xcap::FrameReceiver`. Use that type
+Recorder constructors return an `xcap::FrameReceiver`. Use that type
 in explicit annotations instead of `std::sync::mpsc::Receiver<xcap::Frame>`.
 The receiver supports `recv`, `recv_timeout`, `try_recv`, `iter`, and `try_iter`.
 On macOS and Windows the queue defaults to one frame, replaces its oldest frame
 when full, and clears pending frames on `stop()`. On other platforms
 `FrameReceiver` is an alias for the standard library receiver.
 
-On macOS, run `cargo run --example monitor_record_macos_smoke` in a logged-in
-desktop session with screen recording permission and `ffmpeg` with `libx264`
-available on `PATH`. It records a region of the primary display for three
-seconds as a silent H.264 MP4 and verifies that capture restarts after stopping.
-The default output is `target/examples/monitor_record_macos.mp4`. Pass a new
-path after `--` to choose a different file, for example
-`cargo run --example monitor_record_macos_smoke -- target/examples/demo.mp4`.
+The recording smoke test works on macOS and Windows. It records a region of the
+primary display as a three-second silent H.264 MP4 and verifies that capture
+restarts after stopping. Run it in a logged-in
+desktop session with `ffmpeg` and `libx264` available on `PATH`. On macOS, grant
+screen recording permission. On Windows, move a window on the primary display
+if capture times out waiting for a desktop update.
+
+```sh
+cargo run --example monitor_record_smoke
+```
+
+To verify capture continues after the first frame, keep the recorded region
+moving and pass `-- --require-live-frames`. That mode requires at least two
+captured frames with increasing timestamps and a pixel change in the recorded
+region before restart. The example reports the captured and encoded frame counts.
+
+On Windows, add `--features wgc` to use Windows Graphics Capture. The default
+output is `target/examples/monitor_record_smoke.mp4`. Pass a new path after
+`--` to choose a different file. On macOS, the output filesystem must support hard links
+so the example can publish the completed MP4 atomically.
 
 `VideoRecorderOptions` caps the frame rate, records a sub-rectangle in monitor
 units, and controls the cursor and own-window exclusion. Every `Frame` carries a
 `timestamp` measured from when the recorder was created. `OutputSize::Logical`
 asks ScreenCaptureKit to deliver frames at the region's point size instead of
 its Retina pixel size; DXGI ignores it, so keep a CPU downscale as a fallback.
+
+Explicit caps range from 1 to 360 fps, and a zero cap is clamped to 1 fps.
+Use `monitor.video_recorder_with_native_fps(options)` to request the backend's
+own capture cadence. To measure delivered frames on a high-refresh display,
+run `cargo run --example monitor_record_options -- --native-fps --seconds 10`
+while the capture region has continuous motion.
 
 ```rust
 use std::time::{Duration, Instant};
@@ -262,11 +281,18 @@ fn main() {
 
 ```
 
-More examples in [examples](./examples). Run the examples for your platform with
-`bash scripts/run-examples.sh` from a graphical session with capture permission.
-On Windows, pass `--features wgc` to test that backend. Each run stores logs,
-screenshots and recordings in a new directory under `target/examples/`. The script
-continues after failures and exits with a nonzero status if any example fails.
+Run the [examples](./examples) from a graphical session with capture permission.
+Use `bash scripts/run-examples.sh` on macOS or Linux. On Windows, run these
+commands in PowerShell to test the default DXGI backend and WGC respectively.
+
+```powershell
+.\scripts\run-examples.ps1
+.\scripts\run-examples.ps1 --features wgc
+```
+
+Each run stores logs, screenshots and recordings in a new directory under
+`target/examples/`. The runner continues after failures and exits with a
+nonzero status if any example fails.
 
 The recording examples can also be run individually:
 

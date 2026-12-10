@@ -5,6 +5,8 @@ use std::{
 
 use crate::{XCapResult, platform::impl_video_recorder::ImplVideoRecorder};
 
+const MAX_FPS: u32 = 360;
+
 /// A rectangle in monitor units, the same space as [`crate::Monitor::capture_region`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureRegion {
@@ -101,7 +103,7 @@ impl FrameBufferPool {
 /// Options for [`crate::Monitor::video_recorder_with_options`].
 #[derive(Debug, Clone)]
 pub struct VideoRecorderOptions {
-    /// Upper bound on the delivered frame rate, clamped to `1..=60`.
+    /// Upper bound on the sustained frame rate delivered by [`FrameReceiver`], clamped to `1..=360`.
     pub fps: u32,
     /// Sub-rectangle of the monitor to record, in monitor units.
     /// `None` records the whole monitor.
@@ -141,9 +143,15 @@ impl Default for VideoRecorderOptions {
 }
 
 impl VideoRecorderOptions {
+    /// Set the frame-rate cap, clamped to `1..=360`.
     pub fn fps(mut self, fps: u32) -> Self {
-        self.fps = fps.clamp(1, 60);
+        self.fps = fps.clamp(1, MAX_FPS);
         self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pub(crate) fn frame_rate_cap(&self) -> u32 {
+        self.fps.clamp(1, MAX_FPS)
     }
 
     pub fn region(mut self, region: CaptureRegion) -> Self {
@@ -204,6 +212,31 @@ struct FrameQueue {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+impl FrameQueue {
+    fn delivery_wait(
+        &self,
+        now: std::time::Instant,
+        next_delivery_at: &mut Option<std::time::Instant>,
+    ) -> Duration {
+        if self.interval.is_zero() {
+            return Duration::ZERO;
+        }
+        let Some(deadline) = *next_delivery_at else {
+            *next_delivery_at = Some(now + self.interval);
+            return Duration::ZERO;
+        };
+        if now < deadline {
+            return deadline.duration_since(now);
+        }
+        let tolerance = Duration::from_millis(1).min(self.interval / 2);
+        // Keep the cadence through small wakeup delays. After a long gap,
+        // discard missed slots so they cannot be delivered as a burst.
+        *next_delivery_at = Some((deadline + self.interval).max(now + (self.interval - tolerance)));
+        Duration::ZERO
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Debug, Default)]
 struct FrameQueueState {
     frames: std::collections::VecDeque<Frame>,
@@ -211,7 +244,7 @@ struct FrameQueueState {
     running: bool,
     receiver_alive: bool,
     closed: bool,
-    last_received: Option<std::time::Instant>,
+    next_delivery_at: Option<std::time::Instant>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -256,13 +289,8 @@ impl FrameReceiver {
             let until_frame = if state.frames.is_empty() {
                 None
             } else {
-                let wait = state.last_received.map_or(Duration::ZERO, |last| {
-                    self.shared
-                        .interval
-                        .saturating_sub(now.duration_since(last))
-                });
+                let wait = self.shared.delivery_wait(now, &mut state.next_delivery_at);
                 if wait.is_zero() {
-                    state.last_received = Some(now);
                     return Ok(state.frames.pop_front().unwrap());
                 }
                 Some(wait)
@@ -314,9 +342,12 @@ pub(crate) struct DeliveryGate {
 impl DeliveryGate {
     pub fn new(
         capacity: usize,
-        interval: Duration,
+        fps_cap: Option<u32>,
         pool: Option<FrameBufferPool>,
     ) -> (Arc<Self>, FrameReceiver) {
+        let interval = fps_cap.map_or(Duration::ZERO, |fps| {
+            Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(fps)))
+        });
         let shared = Arc::new(FrameQueue {
             state: Mutex::new(FrameQueueState {
                 receiver_alive: true,
@@ -338,7 +369,7 @@ impl DeliveryGate {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
         state.running = true;
-        state.last_received = None;
+        state.next_delivery_at = None;
         self.shared.changed.notify_all();
         state.generation
     }
@@ -509,6 +540,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_rate_cap_preserves_zero_and_supports_high_frame_rates() {
+        let mut options = VideoRecorderOptions::default();
+        assert_eq!(options.frame_rate_cap(), 60);
+        options.fps = 0;
+        assert_eq!(options.frame_rate_cap(), 1);
+        options.fps = u32::MAX;
+        assert_eq!(options.frame_rate_cap(), 360);
+        assert_eq!(options.clone().fps(0).fps, 1);
+        assert_eq!(options.clone().fps(240).fps, 240);
+        assert_eq!(options.fps(u32::MAX).fps, 360);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn pacing_delivers_near_the_cap_with_a_faster_source() {
+        let wake_delay = Duration::from_micros(200);
+        let run_time = Duration::from_secs(10);
+        let start = std::time::Instant::now();
+        for (source_micros, fps_cap, round_wait_to_millis) in [
+            (2500, Some(360), false),
+            (2500, Some(360), true),
+            (2000, Some(360), true),
+            (2500, None, false),
+        ] {
+            let source_interval = Duration::from_micros(source_micros);
+            let (gate, _) = DeliveryGate::new(1, fps_cap, None);
+            let mut next_delivery_at = None;
+            let mut next_source_frame = start;
+            let mut wake_at = None;
+            let mut delivered = 0;
+
+            loop {
+                // A new frame replaces any pending frame. A timed wake can also
+                // deliver a pending frame between source arrivals.
+                let now = wake_at.map_or(next_source_frame, |wake| next_source_frame.min(wake));
+                let elapsed = now.duration_since(start);
+                if elapsed >= run_time {
+                    break;
+                }
+                if now == next_source_frame {
+                    next_source_frame += source_interval;
+                }
+                let wait = gate.shared.delivery_wait(now, &mut next_delivery_at);
+                if wait.is_zero() {
+                    delivered += 1;
+                    wake_at = None;
+                    if let Some(fps) = fps_cap {
+                        assert!(
+                            (delivered - 1) * 1_000_000_000 <= elapsed.as_nanos() * u128::from(fps)
+                        );
+                    }
+                } else {
+                    let timer_wait = if round_wait_to_millis {
+                        // Model the millisecond timeout of a Windows condition variable.
+                        Duration::from_millis(wait.as_nanos().div_ceil(1_000_000) as u64)
+                    } else {
+                        wait + wake_delay
+                    };
+                    wake_at = Some(now + timer_wait);
+                }
+            }
+
+            if let Some(fps) = fps_cap {
+                let expected = u128::from(fps) * u128::from(run_time.as_secs());
+                // Allow up to 2% throughput loss from millisecond rounding.
+                let minimum = if round_wait_to_millis {
+                    (expected * 98).div_ceil(100)
+                } else {
+                    expected - 1
+                };
+                assert!(
+                    (minimum..=expected).contains(&delivered),
+                    "delivered {delivered} frames, expected {minimum}..={expected} \
+                     (source interval: {source_micros} µs, millisecond timeout: {round_wait_to_millis})"
+                );
+            } else {
+                assert_eq!(delivered, run_time.as_nanos() / source_interval.as_nanos());
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn pacing_absorbs_wakeup_jitter_without_bursting_after_idle() {
+        let (gate, _) = DeliveryGate::new(1, Some(100), None);
+        let start = std::time::Instant::now();
+        let mut deadline = None;
+        let mut wait_at = |millis| {
+            gate.shared
+                .delivery_wait(start + Duration::from_millis(millis), &mut deadline)
+        };
+
+        assert_eq!(wait_at(0), Duration::ZERO);
+        assert_eq!(wait_at(9), Duration::from_millis(1));
+        assert_eq!(wait_at(11), Duration::ZERO);
+        assert_eq!(wait_at(20), Duration::ZERO);
+        assert_eq!(wait_at(1000), Duration::ZERO);
+        assert_eq!(wait_at(1000), Duration::from_millis(9));
+    }
+
+    #[test]
     fn pool_preserves_buffers_for_other_sizes() {
         let pool = FrameBufferPool::new(2);
         let small = Vec::with_capacity(128);
@@ -549,7 +681,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn queue_retains_latest_and_clears_on_stop() {
-        let (gate, rx) = DeliveryGate::new(1, Duration::ZERO, None);
+        let (gate, rx) = DeliveryGate::new(1, None, None);
         let generation = gate.start();
         gate.deliver(generation, Frame::new(1, 1, vec![1; 4]));
         gate.deliver(generation, Frame::new(1, 1, vec![2; 4]));
@@ -579,7 +711,7 @@ mod tests {
     #[test]
     fn rate_limit_delays_the_final_frame_without_another_capture() {
         let interval = Duration::from_millis(10);
-        let (gate, rx) = DeliveryGate::new(1, interval, None);
+        let (gate, rx) = DeliveryGate::new(1, Some(100), None);
         let generation = gate.start();
         gate.deliver(generation, Frame::new(1, 1, vec![1; 4]));
         let before_first_receive = std::time::Instant::now();
@@ -596,7 +728,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn explicitly_closing_a_live_producer_disconnects_receiver() {
-        let (gate, rx) = DeliveryGate::new(1, Duration::ZERO, None);
+        let (gate, rx) = DeliveryGate::new(1, None, None);
         gate.close();
         assert_eq!(
             rx.recv_timeout(Duration::ZERO).unwrap_err(),

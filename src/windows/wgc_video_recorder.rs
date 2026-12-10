@@ -61,6 +61,7 @@ pub(crate) struct ImplVideoRecorder {
     item: GraphicsCaptureItem,
     runtime: Arc<Mutex<Option<WgcRuntime>>>,
     gate: Arc<DeliveryGate>,
+    fps_cap: Option<u32>,
     region: Option<CaptureRegion>,
     buffer_pool: Option<FrameBufferPool>,
     created: Instant,
@@ -78,6 +79,12 @@ impl ImplVideoRecorder {
                 (x, y, width, height)
             }
             None => (0, 0, item_size.Width as u32, item_size.Height as u32),
+        };
+        let region = CaptureRegion {
+            x,
+            y,
+            width,
+            height,
         };
 
         let device = {
@@ -100,12 +107,11 @@ impl ImplVideoRecorder {
             &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                 move |frame_pool, _| {
                     let now = created.elapsed();
-                    let mut frame =
-                        get_next_frame(frame_pool, x, y, width, height, buffer_pool.as_ref())
-                            .map_err(|error| {
-                                log::error!("wgc get_next_frame failed: {error}");
-                                WindowsError::empty()
-                            })?;
+                    let mut frame = get_next_frame(frame_pool, region, buffer_pool.as_ref())
+                        .map_err(|error| {
+                            log::error!("wgc get_next_frame failed: {error}");
+                            WindowsError::empty()
+                        })?;
                     frame.timestamp = now;
 
                     gate.deliver(generation, frame);
@@ -127,6 +133,20 @@ impl ImplVideoRecorder {
             );
         }
 
+        let min_update_interval = match self.fps_cap {
+            // Some Windows builds retain the default throttle for intervals below 1 ms.
+            None => Some(Duration::from_millis(1)),
+            // The system default can miss 60 fps on a faster display. Leave
+            // headroom for compositor timing and enforce the cap in the queue.
+            Some(fps) if fps >= 60 => Some(Duration::from_secs_f64(0.5 / f64::from(fps))),
+            Some(_) => None,
+        };
+        if let Some(interval) = min_update_interval
+            && let Err(e) = session.SetMinUpdateInterval(interval.into())
+        {
+            log::debug!("SetMinUpdateInterval failed, using system default: {e:?}");
+        }
+
         Ok(WgcRuntime {
             frame_pool,
             session,
@@ -138,6 +158,7 @@ impl ImplVideoRecorder {
     pub fn new(
         h_monitor: HMONITOR,
         options: VideoRecorderOptions,
+        fps_cap: Option<u32>,
     ) -> XCapResult<(Self, crate::FrameReceiver)> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item = unsafe { interop.CreateForMonitor::<GraphicsCaptureItem>(h_monitor)? };
@@ -147,7 +168,7 @@ impl ImplVideoRecorder {
                 .channel_capacity
                 .map(|c| c.clamp(1, 16))
                 .unwrap_or(1),
-            Duration::from_secs_f64(1.0 / options.fps.clamp(1, 60) as f64),
+            fps_cap,
             options.buffer_pool.clone(),
         );
 
@@ -155,6 +176,7 @@ impl ImplVideoRecorder {
             item,
             runtime: Arc::new(Mutex::new(None)),
             gate,
+            fps_cap,
             region: options.region,
             buffer_pool: options.buffer_pool,
             created: Instant::now(),

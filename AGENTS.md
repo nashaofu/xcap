@@ -41,6 +41,6 @@ cargo check --all-targets --target x86_64-pc-windows-gnu
 cargo check --all-targets --target x86_64-pc-windows-gnu --features wgc
 ```
 
-macOS 录屏改动可在已登录的图形会话中运行 `cargo run --example monitor_record_macos_smoke`。该示例需要系统录屏权限和 PATH 中支持 `libx264` 的 `ffmpeg`，录制主显示器的一块区域到 `target/examples/monitor_record_macos.mp4`，并检查停止后清队列和重启。可在 `--` 后传入新的输出路径。回调超时和断开由单元测试模拟。
+macOS 和 Windows 录屏改动可在已登录的图形会话中运行 `cargo run --example monitor_record_smoke`。该示例需要系统录屏权限和 PATH 中支持 `libx264` 的 `ffmpeg`，录制主显示器的一块区域到 `target/examples/monitor_record_smoke.mp4`，并检查停止后清队列和重启。可在 `--` 后传入新的输出路径。回调超时和断开由单元测试模拟。
 
 Linux 构建依赖见 [CI 配置](.github/workflows/ci.yaml) 和 [README](README.md)。报告验证结果时，区分编译检查、单元测试与实际采集，说明因系统、权限或依赖未执行的检查。

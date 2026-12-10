@@ -1,7 +1,7 @@
 use std::{
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use windows::{
@@ -59,6 +59,7 @@ impl ImplVideoRecorder {
     pub fn new(
         h_monitor: HMONITOR,
         options: VideoRecorderOptions,
+        fps_cap: Option<u32>,
     ) -> XCapResult<(Self, crate::FrameReceiver)> {
         // `VideoRecorderOptions::output_size` is a macOS compositor hint with
         // no DXGI equivalent: `OutputSize::Logical` is deliberately ignored,
@@ -87,11 +88,8 @@ impl ImplVideoRecorder {
                         .channel_capacity
                         .map(|c| c.clamp(1, 16))
                         .unwrap_or(1);
-                    let (gate, sx) = DeliveryGate::new(
-                        channel_cap,
-                        Duration::from_secs_f64(1.0 / options.fps.clamp(1, 60) as f64),
-                        options.buffer_pool.clone(),
-                    );
+                    let (gate, sx) =
+                        DeliveryGate::new(channel_cap, fps_cap, options.buffer_pool.clone());
                     let s = Self {
                         worker: Arc::new(Worker {
                             gate,

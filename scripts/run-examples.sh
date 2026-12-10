@@ -21,19 +21,7 @@ for source in "$root"/examples/*.rs; do
         focused_window)
             args+=(--once)
             ;;
-        monitor_record_macos_smoke)
-            if [[ "$host" != Darwin ]]; then
-                printf 'SKIP %s (macOS only)\n' "$name"
-                skipped=$((skipped + 1))
-                continue
-            fi
-            if ! command -v ffmpeg >/dev/null 2>&1; then
-                printf 'FAIL %s (ffmpeg is required on PATH)\n' "$name"
-                failed=$((failed + 1))
-                continue
-            fi
-            ;;
-        monitor_record_options|monitor_record_region)
+        monitor_record_smoke|monitor_record_options|monitor_record_region)
             case "$host" in
                 Darwin|MINGW*|MSYS*|CYGWIN*) ;;
                 *)
@@ -42,6 +30,11 @@ for source in "$root"/examples/*.rs; do
                     continue
                     ;;
             esac
+            if [[ "$name" == monitor_record_smoke ]] && ! command -v ffmpeg >/dev/null 2>&1; then
+                printf 'FAIL %s (ffmpeg is required on PATH)\n' "$name"
+                failed=$((failed + 1))
+                continue
+            fi
             ;;
     esac
 

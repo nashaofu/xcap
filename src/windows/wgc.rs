@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
-    sync::{LazyLock, Mutex, mpsc::channel},
-    time::Duration,
+    sync::{
+        LazyLock, Mutex,
+        mpsc::{Receiver, RecvTimeoutError, channel},
+    },
+    time::{Duration, Instant},
 };
 
 use image::RgbaImage;
@@ -11,6 +14,7 @@ use windows::{
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+        SizeInt32,
     },
     Win32::{
         Foundation::HWND,
@@ -27,12 +31,11 @@ use windows::{
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
     },
-    core::Error as WindowsError,
     core::{IInspectable, Interface, Ref, factory},
 };
 
 use crate::{
-    Frame,
+    CaptureRegion, Frame,
     error::{XCapError, XCapResult},
 };
 
@@ -61,30 +64,83 @@ pub(super) static WINDOW_GRAPHICS_CAPTURE_ITEM: LazyLock<
     Mutex<HashMap<usize, GraphicsCaptureItem>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+enum FrameRead {
+    Pending,
+    Complete(Frame),
+    Resize(SizeInt32),
+}
+
 pub(super) fn get_next_frame(
     frame_pool: Ref<'_, Direct3D11CaptureFramePool>,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
+    region: CaptureRegion,
     pool: Option<&crate::FrameBufferPool>,
 ) -> XCapResult<Frame> {
+    match read_frame(frame_pool, Some(region), pool)? {
+        FrameRead::Pending => Err(XCapError::new("WGC frame is not available yet")),
+        FrameRead::Complete(frame) => Ok(frame),
+        FrameRead::Resize(_) => Err(XCapError::new("WGC recording frame exceeds the texture")),
+    }
+}
+
+fn read_frame(
+    frame_pool: Ref<'_, Direct3D11CaptureFramePool>,
+    region: Option<CaptureRegion>,
+    pool: Option<&crate::FrameBufferPool>,
+) -> XCapResult<FrameRead> {
     let frame_pool = frame_pool
         .as_ref()
         .ok_or(XCapError::new("Frame pool is null"))?;
-    let frame = guard(frame_pool.TryGetNextFrame()?, |val| {
+    let next = match frame_pool.TryGetNextFrame() {
+        Ok(frame) => frame,
+        // The windows binding uses the empty error for a successful null result.
+        Err(error) if error.code() == windows::core::Error::empty().code() => {
+            return Ok(FrameRead::Pending);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let frame = guard(next, |val| {
         val.Close().unwrap_or_else(|error| {
             log::error!("Direct3D11CaptureFrame Close failed: {:?}", error);
         });
     });
 
+    let content_size = if region.is_none() {
+        let size = frame.ContentSize()?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Ok(FrameRead::Pending);
+        }
+        Some(size)
+    } else {
+        None
+    };
     let surface = frame.Surface()?;
 
     let access = surface.cast::<IDirect3DDxgiInterfaceAccess>()?;
     let source_texture = unsafe { access.GetInterface::<ID3D11Texture2D>()? };
-    let mut source_texture_desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe {
-        source_texture.GetDesc(&mut source_texture_desc);
+    let CaptureRegion {
+        x,
+        y,
+        width,
+        height,
+    } = match region {
+        Some(region) => region,
+        None => {
+            let size =
+                content_size.ok_or_else(|| XCapError::new("WGC frame content size is missing"))?;
+            let mut texture = D3D11_TEXTURE2D_DESC::default();
+            unsafe { source_texture.GetDesc(&mut texture) };
+            // A resize can make the frame's content and the pool texture differ.
+            let (width, height) = (size.Width as u32, size.Height as u32);
+            if width > texture.Width || height > texture.Height {
+                return Ok(FrameRead::Resize(size));
+            }
+            CaptureRegion {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }
+        }
     };
 
     texture_to_frame(
@@ -97,40 +153,56 @@ pub(super) fn get_next_frame(
         height,
         pool,
     )
+    .map(FrameRead::Complete)
 }
 
-pub(super) fn process_frame_arrival(
-    frame_pool: Ref<'_, Direct3D11CaptureFramePool>,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> XCapResult<RgbaImage> {
-    let frame = get_next_frame(frame_pool, x, y, width, height, None)?;
-
-    RgbaImage::from_raw(frame.width, frame.height, frame.raw)
-        .ok_or(XCapError::new("RgbaImage::from_raw failed"))
-}
-
-pub(super) fn wgc_capture(
-    item: &GraphicsCaptureItem,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> XCapResult<RgbaImage> {
-    let item_size = item.Size()?;
+fn wgc_capture(item: &GraphicsCaptureItem, region: Option<CaptureRegion>) -> XCapResult<RgbaImage> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut size = item.Size()?;
     let device = {
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&*IDXGIDEVICE)? };
         inspectable.cast::<IDirect3DDevice>()?
     };
 
+    let mut last_read_error = None;
+    while Instant::now() < deadline {
+        match capture_once(item, &device, size, region, deadline, &mut last_read_error)? {
+            FrameRead::Complete(frame) => {
+                return RgbaImage::from_raw(frame.width, frame.height, frame.raw)
+                    .ok_or(XCapError::new("RgbaImage::from_raw failed"));
+            }
+            FrameRead::Resize(content_size) => size = content_size,
+            FrameRead::Pending => continue,
+        }
+    }
+    Err(with_read_error(capture_timeout(), last_read_error.as_ref()))
+}
+
+fn capture_timeout() -> XCapError {
+    XCapError::new("WGC did not deliver a complete frame within 3 seconds")
+}
+
+fn with_read_error(failure: XCapError, last_read_error: Option<&XCapError>) -> XCapError {
+    match last_read_error {
+        Some(error) => XCapError::new(format!("{failure}. Last frame read error: {error}")),
+        None => failure,
+    }
+}
+
+fn capture_once(
+    item: &GraphicsCaptureItem,
+    device: &IDirect3DDevice,
+    size: SizeInt32,
+    region: Option<CaptureRegion>,
+    deadline: Instant,
+    last_read_error: &mut Option<XCapError>,
+) -> XCapResult<FrameRead> {
     let frame_pool = guard(
         Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &device,
+            device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             1,
-            item_size,
+            size,
         )?,
         |val| {
             val.Close().unwrap_or_else(|error| {
@@ -143,10 +215,10 @@ pub(super) fn wgc_capture(
     frame_pool.FrameArrived(
         &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new({
             move |frame_pool, _| {
-                let frame = process_frame_arrival(frame_pool, x, y, width, height)
-                    .map_err(|_| WindowsError::empty())?;
-
-                let _ = sender.send(frame);
+                let result = read_frame(frame_pool, region, None);
+                if !matches!(result, Ok(FrameRead::Pending)) {
+                    let _ = sender.send(result);
+                }
                 Ok(())
             }
         }),
@@ -172,9 +244,28 @@ pub(super) fn wgc_capture(
     }
 
     session.StartCapture()?;
-    let frame = receiver.recv_timeout(Duration::from_millis(3000))?;
+    wait_for_frame(&receiver, deadline, last_read_error)
+}
 
-    Ok(frame)
+fn wait_for_frame(
+    receiver: &Receiver<XCapResult<FrameRead>>,
+    deadline: Instant,
+    last_read_error: &mut Option<XCapError>,
+) -> XCapResult<FrameRead> {
+    let failure = loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break capture_timeout();
+        };
+        match receiver.recv_timeout(remaining) {
+            Ok(Ok(frame)) => return Ok(frame),
+            Ok(Err(error)) => *last_read_error = Some(error),
+            Err(RecvTimeoutError::Timeout) => break capture_timeout(),
+            Err(RecvTimeoutError::Disconnected) => {
+                break XCapError::new("WGC frame callback disconnected before delivering a frame");
+            }
+        }
+    };
+    Err(with_read_error(failure, last_read_error.as_ref()))
 }
 
 pub(super) fn capture_monitor(
@@ -187,30 +278,96 @@ pub(super) fn capture_monitor(
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let mut monitor_items = MONITOR_GRAPHICS_CAPTURE_ITEM.lock()?;
     let key = h_monitor.0 as usize;
+    let region = Some(CaptureRegion {
+        x,
+        y,
+        width,
+        height,
+    });
     if let Some(item) = monitor_items.get(&key) {
-        wgc_capture(item, x, y, width, height)
+        wgc_capture(item, region)
     } else {
         let item = unsafe { interop.CreateForMonitor::<GraphicsCaptureItem>(h_monitor)? };
         monitor_items.insert(key, item.clone());
-        wgc_capture(&item, x, y, width, height)
+        wgc_capture(&item, region)
     }
 }
 
-pub(super) fn capture_window(
-    hwnd: HWND,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> XCapResult<RgbaImage> {
+pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let mut window_items = WINDOW_GRAPHICS_CAPTURE_ITEM.lock()?;
     let key = hwnd.0 as usize;
     if let Some(item) = window_items.get(&key) {
-        wgc_capture(item, x, y, width, height)
+        wgc_capture(item, None)
     } else {
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
         window_items.insert(key, item.clone());
-        wgc_capture(&item, x, y, width, height)
+        wgc_capture(&item, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_accepts_a_valid_frame_after_a_read_error() {
+        let (sender, receiver) = channel();
+        sender.send(Err(XCapError::new("failed frame"))).unwrap();
+        sender
+            .send(Ok(FrameRead::Complete(Frame::new(1, 1, vec![1; 4]))))
+            .unwrap();
+
+        let result = wait_for_frame(
+            &receiver,
+            Instant::now() + Duration::from_secs(3),
+            &mut None,
+        );
+        assert!(matches!(result, Ok(FrameRead::Complete(frame)) if frame.raw == [1; 4]));
+    }
+
+    #[test]
+    fn screenshot_reports_the_last_read_error_on_disconnect() {
+        let (sender, receiver) = channel();
+        sender.send(Err(XCapError::new("first failure"))).unwrap();
+        sender.send(Err(XCapError::new("latest failure"))).unwrap();
+        drop(sender);
+
+        let Err(error) = wait_for_frame(
+            &receiver,
+            Instant::now() + Duration::from_secs(3),
+            &mut None,
+        ) else {
+            panic!("expected the callback to disconnect");
+        };
+        assert!(error.to_string().contains("callback disconnected"));
+        assert!(error.to_string().ends_with("latest failure"));
+    }
+
+    #[test]
+    fn screenshot_timeout_preserves_read_error_across_resize() {
+        let (sender, receiver) = channel();
+        sender.send(Err(XCapError::new("failed frame"))).unwrap();
+        sender
+            .send(Ok(FrameRead::Resize(SizeInt32 {
+                Width: 640,
+                Height: 480,
+            })))
+            .unwrap();
+
+        let mut last_read_error = None;
+        let result = wait_for_frame(
+            &receiver,
+            Instant::now() + Duration::from_secs(3),
+            &mut last_read_error,
+        );
+        assert!(matches!(result, Ok(FrameRead::Resize(_))));
+
+        let (_sender, receiver) = channel();
+        let Err(error) = wait_for_frame(&receiver, Instant::now(), &mut last_read_error) else {
+            panic!("expected the rebuilt frame pool to time out");
+        };
+        assert!(error.to_string().contains("within 3 seconds"));
+        assert!(error.to_string().ends_with("failed frame"));
     }
 }

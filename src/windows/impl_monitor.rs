@@ -115,7 +115,7 @@ fn get_hi_dpi_scale_factor(h_monitor: HMONITOR) -> XCapResult<f32> {
     }
 }
 
-fn get_scale_factor(h_monitor: HMONITOR) -> XCapResult<f32> {
+pub(super) fn get_scale_factor(h_monitor: HMONITOR) -> XCapResult<f32> {
     let scale_factor = match get_hi_dpi_scale_factor(h_monitor) {
         Ok(val) => val,
         Err(err) => {
@@ -290,8 +290,9 @@ impl ImplMonitor {
     pub fn video_recorder(
         &self,
         options: VideoRecorderOptions,
+        fps_cap: Option<u32>,
     ) -> XCapResult<(ImplVideoRecorder, crate::FrameReceiver)> {
-        ImplVideoRecorder::new(self.h_monitor, options)
+        ImplVideoRecorder::new(self.h_monitor, options, fps_cap)
     }
 }
 

@@ -242,6 +242,7 @@ impl ImplMonitor {
     pub fn video_recorder(
         &self,
         options: VideoRecorderOptions,
+        fps_cap: Option<u32>,
     ) -> XCapResult<(ImplVideoRecorder, crate::FrameReceiver)> {
         ImplVideoRecorder::new(
             self.cg_direct_display_id,
@@ -249,6 +250,7 @@ impl ImplMonitor {
             self.height()?,
             self.scale_factor()?,
             options,
+            fps_cap,
         )
     }
 }

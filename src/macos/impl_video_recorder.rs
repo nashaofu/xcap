@@ -309,6 +309,7 @@ impl ImplVideoRecorder {
         display_height: u32,
         scale_factor: f32,
         options: VideoRecorderOptions,
+        fps_cap: Option<u32>,
     ) -> XCapResult<(Self, crate::FrameReceiver)> {
         let created = Instant::now();
         let content = shareable_content()?;
@@ -393,7 +394,7 @@ impl ImplVideoRecorder {
         let channel_cap = options.channel_capacity.map(|c| c.clamp(1, 16));
         let (gate, rx) = DeliveryGate::new(
             channel_cap.unwrap_or(1),
-            Duration::ZERO,
+            fps_cap,
             options.buffer_pool.clone(),
         );
         let running = Arc::new(AtomicBool::new(false));
@@ -415,10 +416,14 @@ impl ImplVideoRecorder {
             configuration.setShowsCursor(options.captures_cursor);
             configuration.setQueueDepth(if channel_cap.is_some_and(|c| c <= 2) {
                 3
+            } else if fps_cap.is_none_or(|fps| fps > 60) {
+                8
             } else {
                 5
             });
-            configuration.setMinimumFrameInterval(CMTime::new(1, options.fps.clamp(1, 60) as i32));
+            if let Some(fps) = fps_cap {
+                configuration.setMinimumFrameInterval(CMTime::new(1, fps as i32));
+            }
 
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
