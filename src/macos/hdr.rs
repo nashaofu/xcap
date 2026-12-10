@@ -30,7 +30,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 struct HdrDecode {
     hdr: HdrImage,
     rgba: Option<RgbaImage>,
-    bgra: Option<RgbaImage>,
+    bgra: Option<Vec<u8>>,
     has_highlights: bool,
 }
 
@@ -349,18 +349,10 @@ fn convert_pixels<const PREVIEW: bool>(
     } else {
         None
     };
-    let bgra = if PREVIEW {
-        Some(
-            RgbaImage::from_raw(width_u32, height_u32, bgra)
-                .ok_or_else(|| "HDR preview BGRA buffer is the wrong size".to_string())?,
-        )
-    } else {
-        None
-    };
     Ok(HdrDecode {
         hdr,
         rgba,
-        bgra,
+        bgra: PREVIEW.then_some(bgra),
         has_highlights,
     })
 }
@@ -615,7 +607,7 @@ mod tests {
         assert_eq!(fused.has_highlights, highlights);
         assert_eq!(fused.hdr.as_bytes(), serial.as_bytes());
         assert_eq!(fused.rgba.as_ref().unwrap().as_raw(), rgba.as_slice());
-        assert_eq!(fused.bgra.as_ref().unwrap().as_raw(), bgra.as_slice());
+        assert_eq!(fused.bgra.as_deref().unwrap(), bgra.as_slice());
     }
 
     #[test]

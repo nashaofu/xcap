@@ -99,13 +99,20 @@ impl Monitor {
 
     /// Capture the monitor as half-float scRGB pixels.
     ///
-    /// Returns [`crate::XCapError::NotSupported`] when the display is not currently
-    /// in HDR mode. Only macOS and Windows implement this.
+    /// On macOS, this requires Apple Silicon and macOS 15 or later.
+    /// On Windows, this uses DXGI even when the `wgc` feature is enabled.
+    /// The method can return [`crate::XCapError::NotSupported`] when the backend
+    /// cannot provide HDR pixels.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn capture_image_hdr(&self) -> XCapResult<HdrImage> {
         self.impl_monitor.capture_image_hdr()
     }
 
+    /// Capture an HDR monitor image with SDR RGBA and BGRA previews.
+    ///
+    /// Available on Apple Silicon Macs with macOS 15 or later. For code shared
+    /// with Windows, call [`Self::capture_image_hdr`] and use
+    /// [`HdrImage::to_sdr`] to produce an RGBA preview.
     #[cfg(target_os = "macos")]
     pub fn capture_image_hdr_with_preview(&self) -> XCapResult<crate::HdrCapture> {
         self.impl_monitor.capture_image_hdr_with_preview()

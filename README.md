@@ -305,6 +305,14 @@ cargo run --example monitor_record_options -- --fps 10 --width 800 --height 600
 cargo run --example monitor_record_options -- --help
 ```
 
+## HDR capture
+
+Use `Monitor::capture_image_hdr()` for HDR monitor screenshots on Apple Silicon Macs running macOS 15 or later and on Windows. Windows uses DXGI for HDR screenshots even with the `wgc` feature enabled. The macOS-only `capture_image_hdr_with_preview()` also returns SDR previews. For a portable RGBA preview, call `HdrImage::to_sdr()`.
+
+To request HDR recording, set `VideoRecorderOptions::default().dynamic_range(DynamicRange::Hdr)`. On Windows, use the default DXGI backend. WGC records in SDR. Check `frame.hdr` on each frame. HDR frames carry their pixels there and have an empty `frame.raw`. SDR frames carry RGBA bytes in `frame.raw`.
+
+**Source compatibility.** Complete struct literals for `VideoRecorderOptions` and `Frame` now require `dynamic_range` and `hdr`, respectively. Use the options builder and `Frame::new` or `Frame::new_at` for SDR frames, or add the new fields to existing literals. Use `..` in destructuring patterns when you only need selected fields.
+
 ## Linux System Requirements
 
 On Linux, the following dependencies need to be installed to compile properly.

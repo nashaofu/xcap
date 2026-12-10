@@ -16,7 +16,7 @@ use objc2::{
     runtime::{NSObjectProtocol, ProtocolObject},
 };
 use objc2_core_foundation::{CFString, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColorSpace, CGDirectDisplayID};
+use objc2_core_graphics::{CGColorSpace, CGDirectDisplayID, kCGColorSpaceExtendedSRGB};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
@@ -31,7 +31,7 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSError, NSObject};
 use objc2_screen_capture_kit::{
     SCCaptureDynamicRange, SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCStreamErrorCode, SCStreamErrorDomain, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use scopeguard::defer;
 
@@ -457,22 +457,46 @@ impl StreamOutput {
 
 #[derive(Debug, Clone)]
 pub struct ImplVideoRecorder {
-    stream: Retained<SCStream>,
-    output: Arc<Mutex<Option<Retained<StreamOutput>>>>,
     queue: Retained<DispatchQueue>,
     created: Instant,
     buffer_pool: Option<FrameBufferPool>,
-    srgb_lut: Option<&'static [u16; 65_536]>,
     running: Arc<AtomicBool>,
     gate: Arc<DeliveryGate>,
-    lifecycle: Arc<Mutex<CaptureState>>,
+    lifecycle: Arc<Mutex<CaptureLifecycle>>,
 }
 
-type Completion = std::sync::mpsc::Receiver<Result<(), String>>;
+#[derive(Debug)]
+struct CaptureLifecycle {
+    state: CaptureState,
+    stream: Retained<SCStream>,
+    output: Option<Retained<StreamOutput>>,
+    sdr_fallback: Option<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>)>,
+}
+
+#[derive(Debug)]
+struct CaptureError {
+    message: String,
+    invalid_configuration: bool,
+}
+
+impl From<&NSError> for CaptureError {
+    fn from(error: &NSError) -> Self {
+        Self {
+            message: error_message(error),
+            invalid_configuration: error
+                .domain()
+                .isEqualToString(unsafe { SCStreamErrorDomain })
+                && error.code() == SCStreamErrorCode::InvalidParameter.0,
+        }
+    }
+}
+
+type Completion = std::sync::mpsc::Receiver<Result<(), CaptureError>>;
 
 #[derive(Debug)]
 enum CaptureState {
     Stopped,
+    StoppedAfterInvalidConfiguration,
     Starting(Completion),
     Running,
     Stopping(Completion),
@@ -481,7 +505,7 @@ enum CaptureState {
 }
 
 impl CaptureState {
-    fn wait_for_completion(&mut self, timeout: Duration) -> XCapResult<Result<(), String>> {
+    fn wait_for_completion(&mut self, timeout: Duration) -> XCapResult<Result<(), CaptureError>> {
         let (operation, completion) = match self {
             Self::Starting(completion) => ("startup", completion),
             Self::Stopping(completion) => ("shutdown", completion),
@@ -499,6 +523,22 @@ impl CaptureState {
         }
     }
 
+    fn settle_start_for_stop(&mut self, timeout: Duration) -> XCapResult<()> {
+        *self = match self.wait_for_completion(timeout)? {
+            Ok(()) => Self::Running,
+            Err(error) => Self::after_start_rejection(&error),
+        };
+        Ok(())
+    }
+
+    fn after_start_rejection(error: &CaptureError) -> Self {
+        if error.invalid_configuration {
+            Self::StoppedAfterInvalidConfiguration
+        } else {
+            Self::Stopped
+        }
+    }
+
     fn completion_lost_error(operation: &str) -> XCapError {
         XCapError::new(format!(
             "ScreenCaptureKit {operation} completion channel disconnected; create a new recorder"
@@ -512,7 +552,7 @@ fn capture_completion() -> (RcBlock<dyn Fn(*mut NSError)>, Completion) {
         let result = if error.is_null() {
             Ok(())
         } else {
-            Err(error_message(unsafe { &*error }))
+            Err(CaptureError::from(unsafe { &*error }))
         };
         let _ = tx.send(result);
     });
@@ -609,7 +649,6 @@ impl ImplVideoRecorder {
         };
 
         let hdr_enabled = options.dynamic_range == DynamicRange::Hdr && hdr::supported();
-        let srgb_lut = hdr_enabled.then(hdr::srgb_to_linear_lut);
         let channel_cap = options.channel_capacity.map(|c| c.clamp(1, 16));
         let (gate, rx) = DeliveryGate::new(
             channel_cap.unwrap_or(1),
@@ -626,48 +665,54 @@ impl ImplVideoRecorder {
                 &excluded,
             );
 
-            let configuration = SCStreamConfiguration::new();
-            configuration.setWidth(output_width);
-            configuration.setHeight(output_height);
-            if hdr_enabled {
-                // The configuration picks the RGhA pixel format and the
-                // extended-range color space for us.
-                configuration.setCaptureDynamicRange(SCCaptureDynamicRange::HDRLocalDisplay);
-            } else {
-                configuration.setPixelFormat(PIXEL_FORMAT_32BGRA);
-            }
-            configuration.setSourceRect(source_rect);
-            configuration.setScalesToFit(false);
-            configuration.setShowsCursor(options.captures_cursor);
-            configuration.setQueueDepth(if channel_cap.is_some_and(|c| c <= 2) {
-                3
-            } else if fps_cap.is_none_or(|fps| fps > 60) {
-                8
-            } else {
-                5
-            });
-            if let Some(fps) = fps_cap {
-                configuration.setMinimumFrameInterval(CMTime::new(1, fps as i32));
-            }
+            let make_configuration = |hdr| {
+                let configuration = SCStreamConfiguration::new();
+                configuration.setWidth(output_width);
+                configuration.setHeight(output_height);
+                if hdr {
+                    configuration.setCaptureDynamicRange(SCCaptureDynamicRange::HDRLocalDisplay);
+                    configuration.setPixelFormat(PIXEL_FORMAT_64RGBA_HALF);
+                    configuration.setColorSpaceName(kCGColorSpaceExtendedSRGB);
+                } else {
+                    configuration.setPixelFormat(PIXEL_FORMAT_32BGRA);
+                }
+                configuration.setSourceRect(source_rect);
+                configuration.setScalesToFit(false);
+                configuration.setShowsCursor(options.captures_cursor);
+                configuration.setQueueDepth(if channel_cap.is_some_and(|c| c <= 2) {
+                    3
+                } else if fps_cap.is_none_or(|fps| fps > 60) {
+                    8
+                } else {
+                    5
+                });
+                if let Some(fps) = fps_cap {
+                    configuration.setMinimumFrameInterval(CMTime::new(1, fps as i32));
+                }
 
+                configuration
+            };
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
-                &configuration,
+                &make_configuration(hdr_enabled),
                 None,
             );
+            let sdr_fallback = hdr_enabled.then(|| (filter, make_configuration(false)));
 
             Ok((
                 ImplVideoRecorder {
-                    stream,
-                    output: Arc::new(Mutex::new(None)),
                     queue: queue.into(),
                     created,
                     buffer_pool: options.buffer_pool.clone(),
-                    srgb_lut,
                     running,
                     gate,
-                    lifecycle: Arc::new(Mutex::new(CaptureState::Stopped)),
+                    lifecycle: Arc::new(Mutex::new(CaptureLifecycle {
+                        state: CaptureState::Stopped,
+                        stream,
+                        output: None,
+                        sdr_fallback,
+                    })),
                 },
                 rx,
             ))
@@ -675,10 +720,15 @@ impl ImplVideoRecorder {
     }
 
     pub fn start(&self) -> XCapResult<()> {
-        let mut state = self.lifecycle.lock()?;
-        match &*state {
+        let mut capture = self.lifecycle.lock()?;
+        match &capture.state {
             CaptureState::Running => return Ok(()),
-            CaptureState::Stopped => self.remove_output()?,
+            CaptureState::Stopped => capture.remove_output()?,
+            CaptureState::StoppedAfterInvalidConfiguration => {
+                capture.remove_output()?;
+                capture.use_sdr_fallback();
+                capture.state = CaptureState::Stopped;
+            }
             CaptureState::CompletionLost(operation) => {
                 return Err(CaptureState::completion_lost_error(operation));
             }
@@ -688,6 +738,21 @@ impl ImplVideoRecorder {
                 ));
             }
         }
+
+        match self.start_stream(&mut capture)? {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if error.invalid_configuration && capture.use_sdr_fallback() {
+                    return self
+                        .start_stream(&mut capture)?
+                        .map_err(|error| XCapError::new(error.message));
+                }
+                Err(XCapError::new(error.message))
+            }
+        }
+    }
+
+    fn start_stream(&self, capture: &mut CaptureLifecycle) -> XCapResult<Result<(), CaptureError>> {
         let generation = self.gate.start();
         let output = StreamOutput::new(
             self.running.clone(),
@@ -695,40 +760,44 @@ impl ImplVideoRecorder {
             generation,
             self.created,
             self.buffer_pool.clone(),
-            self.srgb_lut,
+            capture.sdr_fallback.is_some().then(hdr::srgb_to_linear_lut),
         );
         let protocol: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
         if let Err(error) = unsafe {
-            self.stream.addStreamOutput_type_sampleHandlerQueue_error(
-                protocol,
-                SCStreamOutputType::Screen,
-                Some(&self.queue),
-            )
+            capture
+                .stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    protocol,
+                    SCStreamOutputType::Screen,
+                    Some(&self.queue),
+                )
         } {
             self.gate.stop();
-            return Err(XCapError::new(error_message(&error)));
+            return Ok(Err(CaptureError::from(&*error)));
         }
-        *self.output.lock()? = Some(output);
+        capture.output = Some(output);
         self.running.store(true, Ordering::Release);
         let (handler, completion) = capture_completion();
         unsafe {
-            self.stream
+            capture
+                .stream
                 .startCaptureWithCompletionHandler(Some(&handler))
         };
         // Let the channel disconnect if ScreenCaptureKit releases its callback.
         drop(handler);
-        *state = CaptureState::Starting(completion);
-        match state.wait_for_completion(START_TIMEOUT) {
+        capture.state = CaptureState::Starting(completion);
+        match capture.state.wait_for_completion(START_TIMEOUT) {
             Ok(Ok(())) => {
-                *state = CaptureState::Running;
-                Ok(())
+                capture.state = CaptureState::Running;
+                Ok(Ok(()))
             }
-            Ok(Err(message)) => {
+            Ok(Err(error)) => {
                 self.gate.stop();
                 self.running.store(false, Ordering::Release);
-                *state = CaptureState::Stopped;
-                self.remove_output()?;
-                Err(XCapError::new(message))
+                capture.state = CaptureState::after_start_rejection(&error);
+                capture.remove_output()?;
+                capture.state = CaptureState::Stopped;
+                Ok(Err(error))
             }
             Err(error) => {
                 self.gate.stop();
@@ -739,49 +808,70 @@ impl ImplVideoRecorder {
     }
 
     pub fn stop(&self) -> XCapResult<()> {
-        let mut state = self.lifecycle.lock()?;
+        let mut capture = self.lifecycle.lock()?;
         self.gate.stop();
         self.running.store(false, Ordering::Release);
 
-        if let CaptureState::CompletionLost(operation) = &*state {
+        if let CaptureState::CompletionLost(operation) = &capture.state {
             return Err(CaptureState::completion_lost_error(operation));
         }
-        if matches!(*state, CaptureState::Starting(_)) {
-            *state = match state.wait_for_completion(START_TIMEOUT)? {
-                Ok(()) => CaptureState::Running,
-                Err(_) => CaptureState::Stopped,
-            };
+        if matches!(capture.state, CaptureState::Starting(_)) {
+            capture.state.settle_start_for_stop(START_TIMEOUT)?;
         }
 
-        if matches!(*state, CaptureState::Running | CaptureState::StopFailed) {
+        if matches!(
+            capture.state,
+            CaptureState::Running | CaptureState::StopFailed
+        ) {
             let (handler, completion) = capture_completion();
-            unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&handler)) };
+            unsafe {
+                capture
+                    .stream
+                    .stopCaptureWithCompletionHandler(Some(&handler))
+            };
             drop(handler);
-            *state = CaptureState::Stopping(completion);
+            capture.state = CaptureState::Stopping(completion);
         }
 
-        if matches!(*state, CaptureState::Stopping(_)) {
-            match state.wait_for_completion(START_TIMEOUT)? {
-                Ok(()) => *state = CaptureState::Stopped,
-                Err(message) => {
-                    *state = CaptureState::StopFailed;
-                    return Err(XCapError::new(message));
+        if matches!(capture.state, CaptureState::Stopping(_)) {
+            match capture.state.wait_for_completion(START_TIMEOUT)? {
+                Ok(()) => capture.state = CaptureState::Stopped,
+                Err(error) => {
+                    capture.state = CaptureState::StopFailed;
+                    return Err(XCapError::new(error.message));
                 }
             }
         }
-        self.remove_output()
+        capture.remove_output()
+    }
+}
+
+impl CaptureLifecycle {
+    fn use_sdr_fallback(&mut self) -> bool {
+        let Some((filter, configuration)) = self.sdr_fallback.take() else {
+            return false;
+        };
+        log::info!("ScreenCaptureKit rejected the HDR configuration, switching to SDR");
+        self.stream = unsafe {
+            SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &configuration,
+                None,
+            )
+        };
+        true
     }
 
-    fn remove_output(&self) -> XCapResult<()> {
-        let mut output = self.output.lock()?;
-        if let Some(current) = output.as_deref() {
+    fn remove_output(&mut self) -> XCapResult<()> {
+        if let Some(current) = self.output.as_deref() {
             let protocol: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(current);
             unsafe {
                 self.stream
                     .removeStreamOutput_type_error(protocol, SCStreamOutputType::Screen)
             }
             .map_err(|error| XCapError::new(error_message(&error)))?;
-            *output = None;
+            self.output = None;
         }
         Ok(())
     }
@@ -792,13 +882,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_screencapturekit_invalid_parameter_triggers_configuration_fallback() {
+        use objc2_foundation::NSString;
+
+        let stream_domain = unsafe { SCStreamErrorDomain };
+        let other_domain = NSString::from_str("OtherErrorDomain");
+        for (domain, code, expected) in [
+            (stream_domain, SCStreamErrorCode::InvalidParameter, true),
+            (stream_domain, SCStreamErrorCode::UserDeclined, false),
+            (&*other_domain, SCStreamErrorCode::InvalidParameter, false),
+        ] {
+            let error = unsafe { NSError::errorWithDomain_code_userInfo(domain, code.0, None) };
+            assert_eq!(CaptureError::from(&*error).invalid_configuration, expected);
+        }
+    }
+
+    #[test]
     fn pending_start_can_complete_after_a_timeout() {
         let (tx, rx) = sync_channel(1);
         let mut state = CaptureState::Starting(rx);
         let error = state.wait_for_completion(Duration::ZERO).unwrap_err();
         assert!(error.to_string().contains("startup is still unconfirmed"));
         tx.send(Ok(())).unwrap();
-        assert_eq!(state.wait_for_completion(Duration::ZERO).unwrap(), Ok(()));
+        assert!(state.wait_for_completion(Duration::ZERO).unwrap().is_ok());
+    }
+
+    #[test]
+    fn stop_preserves_late_configuration_rejection_for_restart() {
+        for invalid_configuration in [true, false] {
+            let (tx, rx) = sync_channel(1);
+            let mut state = CaptureState::Starting(rx);
+            assert!(state.wait_for_completion(Duration::ZERO).is_err());
+            assert!(matches!(state, CaptureState::Starting(_)));
+
+            tx.send(Err(CaptureError {
+                message: "start failed".into(),
+                invalid_configuration,
+            }))
+            .unwrap();
+            state.settle_start_for_stop(Duration::ZERO).unwrap();
+
+            if invalid_configuration {
+                assert!(matches!(
+                    state,
+                    CaptureState::StoppedAfterInvalidConfiguration
+                ));
+            } else {
+                assert!(matches!(state, CaptureState::Stopped));
+            }
+        }
     }
 
     #[test]

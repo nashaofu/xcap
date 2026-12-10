@@ -355,10 +355,11 @@ impl Session {
                 Some(HdrMode::Float) => 8usize,
                 Some(HdrMode::Pq) => 4usize,
                 None => {
-                    return Err(XCapError::new(format!(
-                        "DXGI returned an unsupported desktop frame format {:?}",
+                    log::info!(
+                        "DXGI returned an unsupported HDR frame format {:?}",
                         desc.Format
-                    )));
+                    );
+                    return Err(XCapError::NotSupported);
                 }
             };
 

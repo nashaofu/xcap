@@ -40,10 +40,13 @@ pub enum OutputSize {
 
 /// Which range a video recorder should deliver.
 ///
-/// [`Hdr`](Self::Hdr) is a request, not a guarantee: the display has to be
-/// composited in HDR mode and the platform has to expose extended-range frames.
-/// When either is missing the recorder delivers ordinary SDR frames, so callers
-/// must look at each [`Frame`] instead of assuming what they asked for.
+/// [`Hdr`](Self::Hdr) requests extended-range frames on Apple Silicon Macs with
+/// macOS 15 or later and on Windows with the default DXGI backend. The display
+/// and capture backend must support HDR. Windows builds with the `wgc` feature
+/// deliver SDR frames for either request.
+///
+/// A recording can deliver SDR frames after an HDR request. Check [`Frame::hdr`]
+/// on each frame before using its pixel data.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DynamicRange {
     #[default]
@@ -114,6 +117,10 @@ impl FrameBufferPool {
 }
 
 /// Options for [`crate::Monitor::video_recorder_with_options`].
+///
+/// Code using a complete struct literal must include [`Self::dynamic_range`].
+/// Use [`Self::default`] with the builder methods to inherit defaults for
+/// options you do not set.
 #[derive(Debug, Clone)]
 pub struct VideoRecorderOptions {
     /// Upper bound on the sustained frame rate delivered by [`FrameReceiver`], clamped to `1..=360`.
@@ -463,13 +470,18 @@ impl Drop for DeliveryGate {
     }
 }
 
+/// One video frame in SDR or HDR.
+///
+/// Use [`Self::new`] or [`Self::new_at`] to construct SDR frames. Code that
+/// destructures a frame can use `..` to omit fields it does not need.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    /// RGBA pixels, `width * height * 4` bytes.
+    /// For SDR frames, tightly packed RGBA pixels (`width * height * 4` bytes).
+    /// For HDR frames, this buffer is empty and [`Self::hdr`] holds the pixels.
     pub raw: Vec<u8>,
-    /// Linear scRGB pixels for HDR frames. HDR frames have an empty [`Self::raw`].
+    /// Linear scRGB image for HDR frames. SDR frames have `None` here.
     pub hdr: Option<HdrImage>,
     /// Time since the recorder was created.
     pub timestamp: Duration,

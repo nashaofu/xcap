@@ -27,7 +27,8 @@ pub struct HdrImage {
 pub struct HdrCapture {
     pub hdr: HdrImage,
     pub rgba: RgbaImage,
-    pub bgra: RgbaImage,
+    /// Tightly packed BGRA bytes with the same dimensions as `rgba`.
+    pub bgra: Vec<u8>,
     pub has_highlights: bool,
 }
 

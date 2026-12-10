@@ -16,8 +16,8 @@ use windows::{
                 DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
                 DXGI_MODE_ROTATION_ROTATE270,
             },
-            DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice,
-            IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+            DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+            IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
         },
         Gdi::HMONITOR,
     },
@@ -102,24 +102,48 @@ impl ImplVideoRecorder {
         let worker_gate = gate.clone();
         let region = options.region;
         let created = Instant::now();
+        // The monitor handle is an opaque identifier, never dereferenced.
+        let monitor_id = h_monitor.0 as usize;
         let handle = thread::spawn(move || {
             let _close = scopeguard::guard(&worker_gate, |gate| gate.close());
-            let result = match backend {
-                Backend::Sdr {
-                    d3d_device,
-                    d3d_context,
-                    duplication,
-                } => run_sdr(
-                    d3d_device,
-                    d3d_context,
-                    duplication,
-                    &worker_gate,
-                    region,
-                    options.buffer_pool.as_ref(),
-                    created,
-                ),
-                Backend::Hdr(session) => run_hdr(session, &worker_gate, region, created),
-            };
+            let result = (|| {
+                let mut backend = backend;
+                loop {
+                    match backend {
+                        Backend::Sdr {
+                            d3d_device,
+                            d3d_context,
+                            duplication,
+                        } => {
+                            return run_sdr(
+                                d3d_device,
+                                d3d_context,
+                                duplication,
+                                &worker_gate,
+                                region,
+                                options.buffer_pool.as_ref(),
+                                created,
+                            );
+                        }
+                        Backend::Hdr(session) => {
+                            match run_hdr(session, &worker_gate, region, created) {
+                                Err(error)
+                                    if worker_gate.is_connected()
+                                        && (matches!(&error, XCapError::NotSupported)
+                                            || matches!(&error, XCapError::WindowsCoreError(error)
+                                                if error.code() == DXGI_ERROR_ACCESS_LOST)) =>
+                                {
+                                    log::info!(
+                                        "HDR desktop duplication unavailable, continuing in SDR: {error}"
+                                    );
+                                    backend = Self::open_sdr(HMONITOR(monitor_id as _))?;
+                                }
+                                result => return result,
+                            }
+                        }
+                    }
+                }
+            })();
             if let Err(error) = result {
                 log::error!("DXGI capture stopped: {error}");
             }
@@ -234,6 +258,7 @@ fn run_sdr(
                     buffer_pool,
                 )?,
                 rotation,
+                buffer_pool,
             );
             // Stamp capture time, not delivery time: the conversion above can
             // take longer than a frame.
@@ -285,7 +310,11 @@ fn sdr_crop(
 }
 
 /// Rotate a cropped surface back to the display's screen orientation.
-fn orient_frame(mut frame: Frame, rotation: DXGI_MODE_ROTATION) -> Frame {
+fn orient_frame(
+    mut frame: Frame,
+    rotation: DXGI_MODE_ROTATION,
+    buffer_pool: Option<&FrameBufferPool>,
+) -> Frame {
     let (width, height) = match rotation {
         DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => (frame.height, frame.width),
         DXGI_MODE_ROTATION_ROTATE180 => (frame.width, frame.height),
@@ -293,7 +322,8 @@ fn orient_frame(mut frame: Frame, rotation: DXGI_MODE_ROTATION) -> Frame {
     };
     let source_width = frame.width as usize;
     let source_height = frame.height as usize;
-    let mut raw = vec![0u8; width as usize * height as usize * 4];
+    let len = frame.raw.len();
+    let mut raw = buffer_pool.map_or_else(|| Vec::with_capacity(len), |pool| pool.take(len));
     for y in 0..height as usize {
         for x in 0..width as usize {
             let (source_x, source_y) = match rotation {
@@ -303,11 +333,13 @@ fn orient_frame(mut frame: Frame, rotation: DXGI_MODE_ROTATION) -> Frame {
                 _ => unreachable!(),
             };
             let source = (source_y * source_width + source_x) * 4;
-            let target = (y * width as usize + x) * 4;
-            raw[target..target + 4].copy_from_slice(&frame.raw[source..source + 4]);
+            raw.extend_from_slice(&frame.raw[source..source + 4]);
         }
     }
-    frame.raw = raw;
+    let old = std::mem::replace(&mut frame.raw, raw);
+    if let Some(pool) = buffer_pool {
+        pool.recycle(old);
+    }
     frame.width = width;
     frame.height = height;
     frame
@@ -387,17 +419,45 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            values(orient_frame(frame.clone(), DXGI_MODE_ROTATION_ROTATE90)),
+            values(orient_frame(
+                frame.clone(),
+                DXGI_MODE_ROTATION_ROTATE90,
+                None
+            )),
             [4, 2, 0, 5, 3, 1]
         );
         assert_eq!(
-            values(orient_frame(frame.clone(), DXGI_MODE_ROTATION_ROTATE180)),
+            values(orient_frame(
+                frame.clone(),
+                DXGI_MODE_ROTATION_ROTATE180,
+                None
+            )),
             [5, 4, 3, 2, 1, 0]
         );
         assert_eq!(
-            values(orient_frame(frame, DXGI_MODE_ROTATION_ROTATE270)),
+            values(orient_frame(frame, DXGI_MODE_ROTATION_ROTATE270, None)),
             [1, 3, 5, 0, 2, 4]
         );
+    }
+
+    #[test]
+    fn rotation_reuses_output_and_recycles_input() {
+        let pool = FrameBufferPool::new(2);
+        let output = Vec::with_capacity(24);
+        let output_ptr = output.as_ptr();
+        pool.recycle(output);
+
+        let raw: Vec<u8> = (0..6).flat_map(|pixel| [pixel, 0, 0, 255]).collect();
+        let input_ptr = raw.as_ptr();
+        let rotated = orient_frame(
+            Frame::new(2, 3, raw),
+            DXGI_MODE_ROTATION_ROTATE90,
+            Some(&pool),
+        );
+
+        assert_eq!(rotated.raw.as_ptr(), output_ptr);
+        let recycled = pool.take(24);
+        assert_eq!(recycled.as_ptr(), input_ptr);
     }
 
     #[test]
@@ -423,7 +483,7 @@ mod tests {
             DXGI_MODE_ROTATION_ROTATE180,
             DXGI_MODE_ROTATION_ROTATE270,
         ] {
-            let oriented_full = orient_frame(full.clone(), rotation);
+            let oriented_full = orient_frame(full.clone(), rotation, None);
             for sy in 0..oriented_full.height {
                 for sx in 0..oriented_full.width {
                     let region = CaptureRegion {
@@ -433,7 +493,7 @@ mod tests {
                         height: 1,
                     };
                     let rect = sdr_crop(Some(region), full.width, full.height, rotation).unwrap();
-                    let oriented_crop = orient_frame(crop_surface(rect), rotation);
+                    let oriented_crop = orient_frame(crop_surface(rect), rotation, None);
                     let expected = ((sy * oriented_full.width + sx) * 4) as usize;
                     assert_eq!(
                         oriented_crop.raw,
