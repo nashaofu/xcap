@@ -10,11 +10,12 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSNumber, NSString};
 
 use crate::{
+    HdrCapture, HdrImage,
     error::{XCapError, XCapResult},
     video_recorder::VideoRecorderOptions,
 };
 
-use super::{capture::capture, impl_video_recorder::ImplVideoRecorder};
+use super::{capture::capture, hdr, impl_video_recorder::ImplVideoRecorder};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ImplMonitor {
@@ -237,6 +238,26 @@ impl ImplMonitor {
         };
 
         capture(cg_rect, CGWindowListOption::OptionAll, 0)
+    }
+
+    pub fn capture_image_hdr(&self) -> XCapResult<HdrImage> {
+        let (width, height) = self.hdr_output_size()?;
+        hdr::capture_without_preview(self.cg_direct_display_id, width, height)
+    }
+
+    pub fn capture_image_hdr_with_preview(&self) -> XCapResult<HdrCapture> {
+        let (width, height) = self.hdr_output_size()?;
+        hdr::capture(self.cg_direct_display_id, width, height)
+    }
+
+    fn hdr_output_size(&self) -> XCapResult<(usize, usize)> {
+        let display_mode = CGDisplayCopyDisplayMode(self.cg_direct_display_id);
+        let width = CGDisplayMode::pixel_width(display_mode.as_deref());
+        let height = CGDisplayMode::pixel_height(display_mode.as_deref());
+        if width == 0 || height == 0 {
+            return Err(XCapError::new("display has no physical pixel dimensions"));
+        }
+        Ok((width, height))
     }
 
     pub fn video_recorder(

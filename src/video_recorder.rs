@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{XCapResult, platform::impl_video_recorder::ImplVideoRecorder};
+use crate::{HdrImage, XCapResult, platform::impl_video_recorder::ImplVideoRecorder};
 
 const MAX_FPS: u32 = 360;
 
@@ -36,6 +36,22 @@ pub enum OutputSize {
     /// macOS only: other platforms deliver `Native` frames instead, so callers
     /// must keep their own downscale as a fallback.
     Logical,
+}
+
+/// Which range a video recorder should deliver.
+///
+/// [`Hdr`](Self::Hdr) requests extended-range frames on Apple Silicon Macs with
+/// macOS 15 or later and on Windows with the default DXGI backend. The display
+/// and capture backend must support HDR. Windows builds with the `wgc` feature
+/// deliver SDR frames for either request.
+///
+/// A recording can deliver SDR frames after an HDR request. Check [`Frame::hdr`]
+/// on each frame before using its pixel data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DynamicRange {
+    #[default]
+    Sdr,
+    Hdr,
 }
 
 /// Thread-safe pool of reusable RGBA frame byte buffers.
@@ -101,6 +117,10 @@ impl FrameBufferPool {
 }
 
 /// Options for [`crate::Monitor::video_recorder_with_options`].
+///
+/// Code using a complete struct literal must include [`Self::dynamic_range`].
+/// Use [`Self::default`] with the builder methods to inherit defaults for
+/// options you do not set.
 #[derive(Debug, Clone)]
 pub struct VideoRecorderOptions {
     /// Upper bound on the sustained frame rate delivered by [`FrameReceiver`], clamped to `1..=360`.
@@ -119,6 +139,8 @@ pub struct VideoRecorderOptions {
     /// [`OutputSize::Native`] frames, so callers must keep their own downscale
     /// as a fallback on every platform.
     pub output_size: OutputSize,
+    /// Ask for extended-range frames. See [`DynamicRange`].
+    pub dynamic_range: DynamicRange,
     /// Channel capacity, clamped to 1..=16 when set. Supported on macOS and Windows.
     /// When full, the oldest queued frame is replaced by the newest.
     /// The default capacity is one frame.
@@ -136,6 +158,7 @@ impl Default for VideoRecorderOptions {
             captures_cursor: true,
             excludes_own_windows: true,
             output_size: OutputSize::Native,
+            dynamic_range: DynamicRange::Sdr,
             channel_capacity: None,
             buffer_pool: None,
         }
@@ -175,6 +198,11 @@ impl VideoRecorderOptions {
         self.output_size = output_size;
         self
     }
+    pub fn dynamic_range(mut self, dynamic_range: DynamicRange) -> Self {
+        self.dynamic_range = dynamic_range;
+        self
+    }
+
     /// Set the channel capacity, clamped to 1..=16. Supported on macOS and
     /// Windows (DXGI and WGC). The default capacity is one frame.
     /// Stopping clears queued frames; full queues replace the oldest frame.
@@ -423,12 +451,11 @@ impl DeliveryGate {
             }
             return;
         }
-        if state.frames.len() == self.shared.capacity {
-            if let Some(old) = state.frames.pop_front() {
-                if let Some(pool) = &self.shared.pool {
-                    pool.recycle(old.raw);
-                }
-            }
+        if state.frames.len() == self.shared.capacity
+            && let Some(old) = state.frames.pop_front()
+            && let Some(pool) = &self.shared.pool
+        {
+            pool.recycle(old.raw);
         }
         state.frames.push_back(frame);
         self.shared.changed.notify_all();
@@ -442,12 +469,19 @@ impl Drop for DeliveryGate {
     }
 }
 
+/// One video frame in SDR or HDR.
+///
+/// Use [`Self::new`] or [`Self::new_at`] to construct SDR frames. Code that
+/// destructures a frame can use `..` to omit fields it does not need.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    /// RGBA pixels, `width * height * 4` bytes.
+    /// For SDR frames, tightly packed RGBA pixels (`width * height * 4` bytes).
+    /// For HDR frames, this buffer is empty and [`Self::hdr`] holds the pixels.
     pub raw: Vec<u8>,
+    /// Linear scRGB image for HDR frames. SDR frames have `None` here.
+    pub hdr: Option<HdrImage>,
     /// Time since the recorder was created.
     pub timestamp: Duration,
 }
@@ -458,6 +492,7 @@ impl Frame {
             width,
             height,
             raw,
+            hdr: None,
             timestamp: Duration::ZERO,
         }
     }
@@ -467,6 +502,18 @@ impl Frame {
             width,
             height,
             raw,
+            hdr: None,
+            timestamp,
+        }
+    }
+
+    /// Construct an HDR frame using the image's dimensions.
+    pub fn new_hdr(hdr: HdrImage, timestamp: Duration) -> Self {
+        Self {
+            width: hdr.width(),
+            height: hdr.height(),
+            raw: Vec::new(),
+            hdr: Some(hdr),
             timestamp,
         }
     }

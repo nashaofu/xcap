@@ -2,6 +2,8 @@ use crate::FrameReceiver;
 use image::RgbaImage;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::HdrImage;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::video_recorder::VideoRecorderOptions;
 use crate::{VideoRecorder, error::XCapResult, platform::impl_monitor::ImplMonitor};
 
@@ -93,6 +95,29 @@ impl Monitor {
 
     pub fn capture_region(&self, x: u32, y: u32, width: u32, height: u32) -> XCapResult<RgbaImage> {
         self.impl_monitor.capture_region(x, y, width, height)
+    }
+
+    /// Capture the monitor as half-float scRGB pixels.
+    ///
+    /// On macOS, this requires Apple Silicon and macOS 15 or later.
+    /// On Windows, this uses DXGI even when the `wgc` feature is enabled.
+    /// The method can return [`crate::XCapError::NotSupported`] when the backend
+    /// cannot provide HDR pixels.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub fn capture_image_hdr(&self) -> XCapResult<HdrImage> {
+        self.impl_monitor.capture_image_hdr()
+    }
+
+    /// Capture an HDR monitor image with SDR RGBA and BGRA previews.
+    ///
+    /// Available on Apple Silicon Macs with macOS 15 or later and on Windows.
+    /// Windows uses DXGI, including when the `wgc` feature is enabled.
+    /// Both platforms return the same HDR image, RGBA preview, BGRA bytes, and
+    /// highlight flag. Windows generates the SDR preview from the decoded HDR
+    /// image, while macOS creates it during pixel conversion.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub fn capture_image_hdr_with_preview(&self) -> XCapResult<crate::HdrCapture> {
+        self.impl_monitor.capture_image_hdr_with_preview()
     }
 
     pub fn video_recorder(&self) -> XCapResult<(VideoRecorder, FrameReceiver)> {

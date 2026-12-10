@@ -38,7 +38,7 @@ pub fn capture(
         buffer.extend_from_slice(&row[..width * 4]);
     }
 
-    for bgra in buffer.chunks_exact_mut(4) {
+    for bgra in buffer.as_chunks_mut::<4>().0 {
         bgra.swap(0, 2);
     }
 
