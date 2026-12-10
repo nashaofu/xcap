@@ -453,9 +453,10 @@ impl DeliveryGate {
         }
         if state.frames.len() == self.shared.capacity
             && let Some(old) = state.frames.pop_front()
-                && let Some(pool) = &self.shared.pool {
-                    pool.recycle(old.raw);
-                }
+            && let Some(pool) = &self.shared.pool
+        {
+            pool.recycle(old.raw);
+        }
         state.frames.push_back(frame);
         self.shared.changed.notify_all();
     }
