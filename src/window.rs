@@ -85,7 +85,8 @@ impl Window {
     ///
     /// On Windows, the GDI backend uses the thread DPI API to crop invisible
     /// window borders in physical coordinates. On older systems, it crops
-    /// when both the target display and the caller report 100% scaling.
+    /// when the process is per-monitor DPI aware or when both the target
+    /// display and the caller report 100% scaling.
     /// Otherwise, it resizes the full bitmap to the visible window dimensions,
     /// which can leave invisible borders in the image.
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {

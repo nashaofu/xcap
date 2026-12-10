@@ -19,9 +19,12 @@ use windows::{
             },
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-        System::LibraryLoader::GetProcAddress,
+        System::{LibraryLoader::GetProcAddress, Threading::GetCurrentProcess},
         UI::{
-            HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE},
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+                PROCESS_PER_MONITOR_DPI_AWARE,
+            },
             WindowsAndMessaging::{GetClassNameW, GetDesktopWindow, GetWindowRect},
         },
     },
@@ -35,7 +38,7 @@ use crate::{
 
 use super::{
     impl_monitor::get_scale_factor,
-    utils::{bgra_to_rgba, get_os_major_version, load_library},
+    utils::{bgra_to_rgba, get_os_major_version, get_process_dpi_awareness, load_library},
 };
 
 fn monitor_is_unscaled(monitor: HMONITOR) -> Option<bool> {
@@ -58,14 +61,18 @@ fn physical_window_rect(hwnd: HWND) -> XCapResult<Option<RECT>> {
     // export has the documented SetThreadDpiAwarenessContext signature.
     unsafe {
         let Some(address) = GetProcAddress(*user32, s!("SetThreadDpiAwarenessContext")) else {
-            // GetDpiForMonitor can report system DPI for a system-aware
-            // caller. Check the target monitor's actual scale as well.
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
-            if monitor.is_invalid()
-                || monitor_is_unscaled(monitor) != Some(true)
-                || !get_scale_factor(monitor).is_ok_and(|scale| scale == 1.0)
-            {
-                return Ok(None);
+            let per_monitor_aware = get_process_dpi_awareness(GetCurrentProcess())
+                .is_ok_and(|awareness| awareness == PROCESS_PER_MONITOR_DPI_AWARE);
+            if !per_monitor_aware {
+                // GetDpiForMonitor can report system DPI for a system-aware
+                // caller. Check the target monitor's actual scale as well.
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+                if monitor.is_invalid()
+                    || monitor_is_unscaled(monitor) != Some(true)
+                    || !get_scale_factor(monitor).is_ok_and(|scale| scale == 1.0)
+                {
+                    return Ok(None);
+                }
             }
             let mut rect = RECT::default();
             GetWindowRect(hwnd, &mut rect)?;
