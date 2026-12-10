@@ -14,24 +14,40 @@ fn main() -> Result<(), Box<dyn Error>> {
         .find(|monitor| monitor.is_primary().unwrap_or(false))
         .ok_or("no primary monitor found")?;
 
-    let image = monitor.capture_image_hdr()?;
     let output_dir = "target/hdr";
     fs::create_dir_all(output_dir)?;
 
+    let image = monitor.capture_image_hdr()?;
     let raw_path = format!("{output_dir}/capture.scRGB");
     fs::write(&raw_path, image.as_bytes())?;
 
-    let preview_path = format!("{output_dir}/capture-sdr.png");
-    image.to_sdr().save(&preview_path)?;
+    let image_preview_path = format!("{output_dir}/capture-sdr-from-image.png");
+    image.to_sdr().save(&image_preview_path)?;
+
+    let capture = monitor.capture_image_hdr_with_preview()?;
+    let preview_raw_path = format!("{output_dir}/capture-preview.scRGB");
+    fs::write(&preview_raw_path, capture.hdr.as_bytes())?;
+
+    let rgba_path = format!("{output_dir}/capture-sdr-rgba.png");
+    capture.rgba.save(&rgba_path)?;
+
+    let bgra_path = format!("{output_dir}/capture-sdr.bgra");
+    fs::write(&bgra_path, &capture.bgra)?;
 
     println!(
-        "Captured {}x{} HDR pixels (reference white: {:.1} nits, highlights: {}).\nscRGB data: {}\nSDR preview: {}",
+        "Basic API: {}x{} HDR pixels (reference white: {:.1} nits, highlights: {}).\nscRGB data: {}\nSDR preview from HdrImage: {}\nPreview API: {}x{} HDR pixels (highlights: {}).\nscRGB data: {}\nSDR RGBA preview: {}\nSDR BGRA bytes: {}",
         image.width(),
         image.height(),
         image.reference_white_nits(),
         image.has_highlights(),
         raw_path,
-        preview_path,
+        image_preview_path,
+        capture.hdr.width(),
+        capture.hdr.height(),
+        capture.has_highlights,
+        preview_raw_path,
+        rgba_path,
+        bgra_path,
     );
 
     Ok(())

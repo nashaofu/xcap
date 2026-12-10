@@ -265,7 +265,7 @@ cargo run --example monitor_record_options -- --help
 
 ## HDR 采集
 
-在运行 macOS 15 或更高版本的 Apple Silicon Mac 上，以及在 Windows 上，可用 `Monitor::capture_image_hdr()` 截取显示器 HDR 图像。Windows 即使启用了 `wgc`，HDR 截图也走 DXGI。macOS 专有的 `capture_image_hdr_with_preview()` 还会返回 SDR 预览。两端都可用 `HdrImage::to_sdr()` 生成 RGBA 预览。
+在运行 macOS 15 或更高版本的 Apple Silicon Mac 上，以及在 Windows 上，可用 `Monitor::capture_image_hdr()` 截取显示器 HDR 图像。Windows 即使启用了 `wgc`，HDR 截图也走 DXGI。两端都提供 `Monitor::capture_image_hdr_with_preview()`，返回 HDR 图像、RGBA 预览、BGRA 字节和高光标记。Windows 使用 DXGI，包括启用 `wgc` 时。
 
 录屏可通过 `VideoRecorderOptions::default().dynamic_range(DynamicRange::Hdr)` 请求 HDR。Windows 的 HDR 录屏使用默认的 DXGI 后端，WGC 录制 SDR。请逐帧检查 `frame.hdr`。HDR 帧的像素在该字段中，`frame.raw` 为空。SDR 帧的 RGBA 字节在 `frame.raw` 中。
 

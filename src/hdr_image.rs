@@ -22,14 +22,36 @@ pub struct HdrImage {
     sdr_white_nits: f32,
 }
 
-/// An HDR frame and its SDR RGBA/BGRA previews, produced in one pixel pass.
+/// An HDR frame and its SDR RGBA/BGRA previews.
 #[derive(Debug)]
 pub struct HdrCapture {
     pub hdr: HdrImage,
+    /// Tone-mapped preview in tightly packed RGBA format.
     pub rgba: RgbaImage,
-    /// Tightly packed BGRA bytes with the same dimensions as `rgba`.
+    /// Tone-mapped preview in tightly packed BGRA format.
     pub bgra: Vec<u8>,
     pub has_highlights: bool,
+}
+
+impl HdrCapture {
+    /// Build consistent SDR previews from an HDR image.
+    ///
+    /// Both buffers use the same tone mapping and differ only in channel order.
+    pub fn from_hdr(hdr: HdrImage) -> Self {
+        let rgba = hdr.to_sdr();
+        let bgra = rgba
+            .as_raw()
+            .chunks_exact(4)
+            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
+            .collect();
+        let has_highlights = hdr.has_highlights();
+        Self {
+            hdr,
+            rgba,
+            bgra,
+            has_highlights,
+        }
+    }
 }
 
 impl HdrImage {
@@ -455,6 +477,17 @@ mod tests {
         let dim = sample(1, 1, &[[0.25, 0.0, 0.0]]).with_sdr_white(200.0);
         let red = dim.to_sdr().get_pixel(0, 0).0[0];
         assert!((88..=90).contains(&red), "unexpected red {red}");
+    }
+
+    #[test]
+    fn hdr_capture_previews_have_matching_pixels_and_channel_order() {
+        let hdr = sample(2, 1, &[[1.0, 0.25, 0.0], [2.0, 1.0, 0.5]]);
+        let capture = HdrCapture::from_hdr(hdr);
+        let rgba = capture.rgba.as_raw();
+        for (rgba, bgra) in rgba.chunks_exact(4).zip(capture.bgra.chunks_exact(4)) {
+            assert_eq!([rgba[2], rgba[1], rgba[0], rgba[3]], bgra);
+        }
+        assert_eq!(capture.has_highlights, capture.hdr.has_highlights());
     }
 
     #[test]

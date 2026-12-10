@@ -292,6 +292,10 @@ impl ImplMonitor {
         super::dxgi::capture_monitor(self.h_monitor)
     }
 
+    pub fn capture_image_hdr_with_preview(&self) -> XCapResult<crate::HdrCapture> {
+        super::dxgi::capture_monitor_with_preview(self.h_monitor)
+    }
+
     pub fn video_recorder(
         &self,
         options: VideoRecorderOptions,

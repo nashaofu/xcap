@@ -307,7 +307,7 @@ cargo run --example monitor_record_options -- --help
 
 ## HDR capture
 
-Use `Monitor::capture_image_hdr()` for HDR monitor screenshots on Apple Silicon Macs running macOS 15 or later and on Windows. Windows uses DXGI for HDR screenshots even with the `wgc` feature enabled. The macOS-only `capture_image_hdr_with_preview()` also returns SDR previews. For a portable RGBA preview, call `HdrImage::to_sdr()`.
+Use `Monitor::capture_image_hdr()` for HDR monitor screenshots on Apple Silicon Macs running macOS 15 or later and on Windows. Windows uses DXGI for HDR screenshots even with the `wgc` feature enabled. `Monitor::capture_image_hdr_with_preview()` returns the HDR image, an RGBA preview, BGRA bytes, and a highlight flag on both platforms. Windows uses DXGI for this method, including with the `wgc` feature.
 
 To request HDR recording, set `VideoRecorderOptions::default().dynamic_range(DynamicRange::Hdr)`. On Windows, use the default DXGI backend. WGC records in SDR. Check `frame.hdr` on each frame. HDR frames carry their pixels there and have an empty `frame.raw`. SDR frames carry RGBA bytes in `frame.raw`.
 

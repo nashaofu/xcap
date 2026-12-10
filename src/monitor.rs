@@ -110,10 +110,12 @@ impl Monitor {
 
     /// Capture an HDR monitor image with SDR RGBA and BGRA previews.
     ///
-    /// Available on Apple Silicon Macs with macOS 15 or later. For code shared
-    /// with Windows, call [`Self::capture_image_hdr`] and use
-    /// [`HdrImage::to_sdr`] to produce an RGBA preview.
-    #[cfg(target_os = "macos")]
+    /// Available on Apple Silicon Macs with macOS 15 or later and on Windows.
+    /// Windows uses DXGI, including when the `wgc` feature is enabled.
+    /// Both platforms return the same HDR image, RGBA preview, BGRA bytes, and
+    /// highlight flag. Windows generates the SDR preview from the decoded HDR
+    /// image, while macOS creates it during pixel conversion.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn capture_image_hdr_with_preview(&self) -> XCapResult<crate::HdrCapture> {
         self.impl_monitor.capture_image_hdr_with_preview()
     }

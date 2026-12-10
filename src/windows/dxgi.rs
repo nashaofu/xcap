@@ -115,6 +115,11 @@ pub(super) struct Crop {
     pub height: u32,
 }
 
+pub(super) fn capture_monitor_with_preview(h_monitor: HMONITOR) -> XCapResult<crate::HdrCapture> {
+    let hdr = Session::open(h_monitor)?.capture_frame()?;
+    Ok(crate::HdrCapture::from_hdr(hdr))
+}
+
 pub(super) fn capture_monitor(h_monitor: HMONITOR) -> XCapResult<HdrImage> {
     Session::open(h_monitor)?.capture_frame()
 }
