@@ -15,6 +15,9 @@ impl Window {
 
 impl Window {
     /// List all windows, sorted by z coordinate.
+    ///
+    /// On Windows, this includes eligible windows owned by the current process,
+    /// including tool windows with no title.
     pub fn all() -> XCapResult<Vec<Window>> {
         let windows = ImplWindow::all()?
             .iter()
@@ -39,6 +42,12 @@ impl Window {
         self.impl_window.app_name()
     }
     /// The window title
+    ///
+    /// On Windows, reading the title of a window owned by the current process
+    /// can synchronously call its window procedure. Reads from another thread
+    /// can return an error if the window does not respond in time. Keep the
+    /// window's owning thread free to process messages. Windows ignores the
+    /// timeout when the caller and the window share a message queue.
     pub fn title(&self) -> XCapResult<String> {
         self.impl_window.title()
     }
@@ -89,6 +98,11 @@ impl Window {
     /// display and the caller report 100% scaling.
     /// Otherwise, it resizes the full bitmap to the visible window dimensions,
     /// which can leave invisible borders in the image.
+    ///
+    /// When capturing a window owned by another thread in the current process,
+    /// GDI copies the window's device context without asking the owner thread
+    /// to repaint. A window that is obscured or has not painted may produce
+    /// incomplete pixels.
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
         self.impl_window.capture_image()
     }
