@@ -1,9 +1,5 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::AtomicUsize,
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
-    },
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -31,7 +27,7 @@ use windows::{
 use crate::{
     XCapError, XCapResult,
     video_recorder::{
-        CaptureRegion, DynamicRange, Frame, QueuePermit, RecorderWaker, VideoRecorderOptions,
+        CaptureRegion, DeliveryGate, DynamicRange, Frame, FrameBufferPool, VideoRecorderOptions,
     },
 };
 
@@ -39,8 +35,6 @@ use super::{
     dxgi,
     utils::{create_d3d_device, texture_to_frame},
 };
-
-const FRAME_QUEUE_CAPACITY: usize = 4;
 
 /// Where frames come from: ordinary BGRA duplication, or an HDR duplication
 /// session that decodes scRGB. The HDR variant is only chosen when the display
@@ -55,36 +49,46 @@ enum Backend {
     Hdr(dxgi::Session),
 }
 
-#[derive(Debug)]
-struct WakerGuard(Arc<RecorderWaker>);
-
-impl Drop for WakerGuard {
-    fn drop(&mut self) {
-        let _ = self.0.shutdown();
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct ImplVideoRecorder {
-    recorder_waker: Arc<RecorderWaker>,
-    _waker_guard: Arc<WakerGuard>,
+    worker: Arc<Worker>,
+}
+
+#[derive(Debug)]
+struct Worker {
+    gate: Arc<DeliveryGate>,
+    handle: Mutex<Option<thread::JoinHandle<()>>>,
+    running: Mutex<bool>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.gate.close();
+        if let Some(handle) = self
+            .handle
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl ImplVideoRecorder {
     pub fn new(
         h_monitor: HMONITOR,
         options: VideoRecorderOptions,
-    ) -> XCapResult<(Self, Receiver<Frame>)> {
+        fps_cap: Option<u32>,
+    ) -> XCapResult<(Self, crate::FrameReceiver)> {
         // `VideoRecorderOptions::output_size` is a macOS compositor hint with
         // no DXGI equivalent: `OutputSize::Logical` is deliberately ignored,
-        // and this backend copies a sub-region at native resolution.
+        // this backend copies a sub-region at native resolution, and the
+        // caller downscales the delivered frames itself.
         let backend = if options.dynamic_range == DynamicRange::Hdr {
             match dxgi::Session::open(h_monitor) {
                 Ok(session) => Backend::Hdr(session),
                 Err(err) => {
-                    // An SDR desktop, a rotated display or a driver without
-                    // DuplicateOutput1 support all land here; the recording
-                    // still works, just without extended range.
                     log::info!("HDR desktop duplication unavailable, recording SDR: {err}");
                     Self::open_sdr(h_monitor)?
                 }
@@ -93,15 +97,13 @@ impl ImplVideoRecorder {
             Self::open_sdr(h_monitor)?
         };
 
-        let (tx, rx) = sync_channel(FRAME_QUEUE_CAPACITY);
-        let queue_depth = Arc::new(AtomicUsize::new(0));
-        let recorder_waker = Arc::new(RecorderWaker::new());
+        let channel_cap = options.channel_capacity.map_or(1, |c| c.clamp(1, 16));
+        let (gate, rx) = DeliveryGate::new(channel_cap, fps_cap, options.buffer_pool.clone());
+        let worker_gate = gate.clone();
         let region = options.region;
-        let interval = Duration::from_secs_f64(1.0 / options.fps.clamp(1, 60) as f64);
         let created = Instant::now();
-
-        let worker_waker = recorder_waker.clone();
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
+            let _close = scopeguard::guard(&worker_gate, |gate| gate.close());
             let result = match backend {
                 Backend::Sdr {
                     d3d_device,
@@ -111,32 +113,27 @@ impl ImplVideoRecorder {
                     d3d_device,
                     d3d_context,
                     duplication,
-                    worker_waker,
-                    tx,
+                    &worker_gate,
                     region,
-                    interval,
+                    options.buffer_pool.as_ref(),
                     created,
                 ),
-                Backend::Hdr(session) => run_hdr(
-                    session,
-                    worker_waker,
-                    tx,
-                    queue_depth,
-                    region,
-                    interval,
-                    created,
-                ),
+                Backend::Hdr(session) => run_hdr(session, &worker_gate, region, created),
             };
-            if let Err(err) = result {
-                log::warn!("the DXGI video recorder stopped: {err}");
+            if let Err(error) = result {
+                log::error!("DXGI capture stopped: {error}");
             }
         });
-
-        let recorder = Self {
-            _waker_guard: Arc::new(WakerGuard(recorder_waker.clone())),
-            recorder_waker,
-        };
-        Ok((recorder, rx))
+        Ok((
+            Self {
+                worker: Arc::new(Worker {
+                    gate,
+                    handle: Mutex::new(Some(handle)),
+                    running: Mutex::new(false),
+                }),
+            },
+            rx,
+        ))
     }
 
     fn open_sdr(h_monitor: HMONITOR) -> XCapResult<Backend> {
@@ -159,39 +156,40 @@ impl ImplVideoRecorder {
     }
 
     pub fn start(&self) -> XCapResult<()> {
-        if self.recorder_waker.is_stopped() {
-            return Err(XCapError::new("DXGI video recorder has already stopped"));
+        let mut running = self.worker.running.lock()?;
+        if !self.worker.gate.is_connected() {
+            return Err(XCapError::new("DXGI frame stream is disconnected"));
         }
-        self.recorder_waker.wake()?;
+        if !*running {
+            self.worker.gate.start();
+            *running = true;
+        }
 
         Ok(())
     }
 
     pub fn stop(&self) -> XCapResult<()> {
-        self.recorder_waker.shutdown()?;
+        let mut running = self.worker.running.lock()?;
+        if *running {
+            self.worker.gate.stop();
+            *running = false;
+        }
 
         Ok(())
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_sdr(
     d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
-    recorder_waker: Arc<RecorderWaker>,
-    tx: SyncSender<Frame>,
+    gate: &DeliveryGate,
     region: Option<CaptureRegion>,
-    interval: Duration,
+    buffer_pool: Option<&FrameBufferPool>,
     created: Instant,
 ) -> XCapResult<()> {
-    let mut last_frame_at: Option<Duration> = None;
     let rotation = unsafe { duplication.GetDesc().Rotation };
-    loop {
-        if !recorder_waker.wait_active()? {
-            return Ok(());
-        }
-
+    while let Some(generation) = gate.wait_for_generation() {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         unsafe {
@@ -217,14 +215,6 @@ fn run_sdr(
             source_texture.GetDesc(&mut source_texture_desc);
 
             let now = created.elapsed();
-            if let Some(last) = last_frame_at {
-                // One millisecond of tolerance keeps a 60 Hz source from
-                // skipping every other frame at a 60 fps cap.
-                if now.saturating_sub(last) + Duration::from_millis(1) < interval {
-                    continue;
-                }
-            }
-
             let (x, y, width, height) = sdr_crop(
                 region,
                 source_texture_desc.Width,
@@ -241,23 +231,17 @@ fn run_sdr(
                     y,
                     width,
                     height,
+                    buffer_pool,
                 )?,
                 rotation,
             );
             // Stamp capture time, not delivery time: the conversion above can
             // take longer than a frame.
             frame.timestamp = now;
-            last_frame_at = Some(now);
-            match tx.try_send(frame) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Disconnected(_)) => {
-                    recorder_waker.shutdown()?;
-                    return Ok(());
-                }
-            }
+            gate.deliver(generation, frame);
         }
     }
+    Ok(())
 }
 
 /// Map a screen-space region into DXGI's unrotated duplication surface.
@@ -333,11 +317,8 @@ fn orient_frame(mut frame: Frame, rotation: DXGI_MODE_ROTATION) -> Frame {
 /// only work between the desktop and the encoder is decoding half floats.
 fn run_hdr(
     session: dxgi::Session,
-    recorder_waker: Arc<RecorderWaker>,
-    tx: SyncSender<Frame>,
-    queue_depth: Arc<AtomicUsize>,
+    gate: &DeliveryGate,
     region: Option<CaptureRegion>,
-    interval: Duration,
     created: Instant,
 ) -> XCapResult<()> {
     let crop = region.map(|region| dxgi::Crop {
@@ -346,45 +327,15 @@ fn run_hdr(
         width: region.width,
         height: region.height,
     });
-    let mut last_frame_at: Option<Duration> = None;
-    loop {
-        if !recorder_waker.wait_active()? {
-            return Ok(());
-        }
-
-        // Throttle before acquiring: converting a 4K HDR frame only to throw
-        // it away costs far more than the frame check does.
-        if let Some(last) = last_frame_at {
-            let wait = interval.saturating_sub(created.elapsed().saturating_sub(last));
-            if !recorder_waker.wait_timeout(wait)? {
-                return Ok(());
-            }
-        }
-        let Some(permit) = QueuePermit::acquire(queue_depth.clone(), FRAME_QUEUE_CAPACITY) else {
-            // The receiver has not made room yet. Skip before DXGI grab and
-            // HDR decode rather than paying for a frame that would be dropped.
-            if !recorder_waker.wait_timeout(interval)? {
-                return Ok(());
-            }
-            continue;
-        };
+    while let Some(generation) = gate.wait_for_generation() {
         let Some((image, acquired_at)) = session.grab(crop, Duration::from_millis(200))? else {
             continue;
         };
         let captured_at = acquired_at.saturating_duration_since(created);
-        last_frame_at = Some(captured_at);
-        let width = image.width();
-        let height = image.height();
-        let frame = Frame::new_hdr(width, height, image, captured_at).with_queue_permit(permit);
-        match tx.try_send(frame) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => {
-                recorder_waker.shutdown()?;
-                return Ok(());
-            }
-        }
+        let frame = Frame::new_hdr(image.width(), image.height(), image, captured_at);
+        gate.deliver(generation, frame);
     }
+    Ok(())
 }
 
 #[cfg(test)]

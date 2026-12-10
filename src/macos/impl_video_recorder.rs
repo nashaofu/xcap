@@ -1,9 +1,9 @@
 use std::{
     slice,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+        mpsc::{RecvTimeoutError, sync_channel},
     },
     time::{Duration, Instant},
 };
@@ -38,7 +38,9 @@ use scopeguard::defer;
 use super::hdr;
 use crate::{
     HdrImage, XCapError, XCapResult,
-    video_recorder::{DynamicRange, Frame, OutputSize, VideoRecorderOptions},
+    video_recorder::{
+        DeliveryGate, DynamicRange, Frame, FrameBufferPool, OutputSize, VideoRecorderOptions,
+    },
 };
 
 /// How long to wait for ScreenCaptureKit before giving up.
@@ -64,16 +66,7 @@ fn shareable_content() -> XCapResult<Retained<SCShareableContent>> {
             let _ = tx.send(result);
         },
     );
-    // Restrict enumeration to on-screen, non-desktop windows: on a busy
-    // desktop the full list carries ~150 off-screen windows we immediately
-    // discard, and the extra marshalling costs ~15 ms on every call (much
-    // more under load). `displays()` is unaffected, and the caller's own
-    // windows are on-screen, so the exclusion list stays identical.
-    unsafe {
-        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            true, true, &handler,
-        )
-    };
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
 
     match rx.recv_timeout(START_TIMEOUT) {
         Ok(Ok(content)) => Ok(content),
@@ -177,14 +170,57 @@ fn rgba_from_420v(
     rgba
 }
 
+fn bgra_to_rgba_into(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    pool: Option<&FrameBufferPool>,
+) -> Vec<u8> {
+    let row_len = width * 4;
+    let total_len = row_len * height;
+    let mut buffer = pool.map_or_else(|| Vec::with_capacity(total_len), |p| p.take(total_len));
+    debug_assert!(buffer.capacity() >= total_len);
+    let dst = &mut buffer.spare_capacity_mut()[..total_len];
+    for y in 0..height {
+        let src_row = &data[y * bytes_per_row..y * bytes_per_row + row_len];
+        let dst_row = &mut dst[y * row_len..(y + 1) * row_len];
+        let mut offset = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{vld4q_u8, vst4q_u8};
+            while offset + 64 <= row_len {
+                // SAFETY: `offset + 64 <= row_len`, both `src_row` and `dst_row`
+                // cover at least `row_len` bytes, and `vld4q_u8`/`vst4q_u8` accept
+                // unaligned byte pointers.
+                unsafe {
+                    let mut px = vld4q_u8(src_row.as_ptr().add(offset));
+                    std::mem::swap(&mut px.0, &mut px.2);
+                    vst4q_u8(dst_row.as_mut_ptr().add(offset).cast::<u8>(), px);
+                }
+                offset += 64;
+            }
+        }
+        while offset + 4 <= row_len {
+            dst_row[offset].write(src_row[offset + 2]);
+            dst_row[offset + 1].write(src_row[offset + 1]);
+            dst_row[offset + 2].write(src_row[offset]);
+            dst_row[offset + 3].write(src_row[offset + 3]);
+            offset += 4;
+        }
+    }
+    // SAFETY: Every byte in `0..total_len` was initialized row-by-row above.
+    unsafe { buffer.set_len(total_len) };
+    buffer
+}
+
 #[derive(Debug)]
 struct StreamOutputVars {
-    tx: SyncSender<Frame>,
     running: Arc<AtomicBool>,
+    gate: Arc<DeliveryGate>,
+    generation: u64,
     created: Instant,
-    /// Whether RGhA frames should be decoded as extended-range sRGB.
-    hdr: bool,
-    /// Cached extended sRGB → linear lookup for RGhA frames.
+    buffer_pool: Option<FrameBufferPool>,
     srgb_lut: Option<&'static [u16; 65_536]>,
     biplanar_logged: AtomicBool,
     unsupported_format_logged: AtomicU32,
@@ -195,6 +231,7 @@ impl StreamOutputVars {
         if !self.running.load(Ordering::Acquire) {
             return;
         }
+        let generation = self.generation;
         let timestamp = self.created.elapsed();
 
         unsafe {
@@ -238,24 +275,13 @@ impl StreamOutputVars {
                         return;
                     }
                     let data = slice::from_raw_parts(base_address.cast::<u8>(), size);
-                    let mut buffer = vec![0; row_len * height];
-                    for (src_row, dst_row) in data
-                        .chunks(bytes_per_row)
-                        .take(height)
-                        .zip(buffer.chunks_exact_mut(row_len))
-                    {
-                        for (src, dst) in src_row[..row_len]
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .zip(dst_row.as_chunks_mut::<4>().0)
-                        {
-                            dst[0] = src[2];
-                            dst[1] = src[1];
-                            dst[2] = src[0];
-                            dst[3] = src[3];
-                        }
-                    }
+                    let buffer = bgra_to_rgba_into(
+                        data,
+                        width,
+                        height,
+                        bytes_per_row,
+                        self.buffer_pool.as_ref(),
+                    );
                     Frame::new_at(width_u32, height_u32, buffer, timestamp)
                 }
                 PIXEL_FORMAT_420V => {
@@ -267,7 +293,7 @@ impl StreamOutputVars {
                     {
                         log::info!(
                             "ScreenCaptureKit delivered SDR 420v; recording as SDR (hdr_requested={} matrix={matrix:?})",
-                            self.hdr
+                            self.srgb_lut.is_some()
                         );
                     }
                     let chroma_width = width.div_ceil(2);
@@ -315,7 +341,7 @@ impl StreamOutputVars {
                         timestamp,
                     )
                 }
-                PIXEL_FORMAT_64RGBA_HALF if self.hdr => {
+                PIXEL_FORMAT_64RGBA_HALF if self.srgb_lut.is_some() => {
                     let bytes_per_row = CVPixelBufferGetBytesPerRow(&pixel_buffer);
                     let size = CVPixelBufferGetDataSize(&pixel_buffer);
                     let base_address = CVPixelBufferGetBaseAddress(&pixel_buffer);
@@ -376,13 +402,7 @@ impl StreamOutputVars {
                 }
             };
 
-            // The stream may be stopped while this callback is converting.
-            if !self.running.load(Ordering::Acquire) {
-                return;
-            }
-
-            // Never block the SCK callback: stopCapture waits for it to return.
-            let _ = self.tx.try_send(frame);
+            self.gate.deliver(generation, frame);
         }
     }
 }
@@ -414,17 +434,19 @@ define_class!(
 
 impl StreamOutput {
     fn new(
-        tx: SyncSender<Frame>,
         running: Arc<AtomicBool>,
+        gate: Arc<DeliveryGate>,
+        generation: u64,
         created: Instant,
-        hdr: bool,
+        buffer_pool: Option<FrameBufferPool>,
         srgb_lut: Option<&'static [u16; 65_536]>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(StreamOutputVars {
-            tx,
             running,
+            gate,
+            generation,
             created,
-            hdr,
+            buffer_pool,
             srgb_lut,
             biplanar_logged: AtomicBool::new(false),
             unsupported_format_logged: AtomicU32::new(0),
@@ -436,9 +458,65 @@ impl StreamOutput {
 #[derive(Debug, Clone)]
 pub struct ImplVideoRecorder {
     stream: Retained<SCStream>,
-    _output: Retained<StreamOutput>,
-    _queue: Retained<DispatchQueue>,
+    output: Arc<Mutex<Option<Retained<StreamOutput>>>>,
+    queue: Retained<DispatchQueue>,
+    created: Instant,
+    buffer_pool: Option<FrameBufferPool>,
+    srgb_lut: Option<&'static [u16; 65_536]>,
     running: Arc<AtomicBool>,
+    gate: Arc<DeliveryGate>,
+    lifecycle: Arc<Mutex<CaptureState>>,
+}
+
+type Completion = std::sync::mpsc::Receiver<Result<(), String>>;
+
+#[derive(Debug)]
+enum CaptureState {
+    Stopped,
+    Starting(Completion),
+    Running,
+    Stopping(Completion),
+    StopFailed,
+    CompletionLost(&'static str),
+}
+
+impl CaptureState {
+    fn wait_for_completion(&mut self, timeout: Duration) -> XCapResult<Result<(), String>> {
+        let (operation, completion) = match self {
+            Self::Starting(completion) => ("startup", completion),
+            Self::Stopping(completion) => ("shutdown", completion),
+            _ => unreachable!("only pending capture operations have a completion"),
+        };
+        match completion.recv_timeout(timeout) {
+            Ok(result) => Ok(result),
+            Err(RecvTimeoutError::Timeout) => Err(XCapError::new(format!(
+                "ScreenCaptureKit {operation} is still unconfirmed"
+            ))),
+            Err(RecvTimeoutError::Disconnected) => {
+                *self = Self::CompletionLost(operation);
+                Err(Self::completion_lost_error(operation))
+            }
+        }
+    }
+
+    fn completion_lost_error(operation: &str) -> XCapError {
+        XCapError::new(format!(
+            "ScreenCaptureKit {operation} completion channel disconnected; create a new recorder"
+        ))
+    }
+}
+
+fn capture_completion() -> (RcBlock<dyn Fn(*mut NSError)>, Completion) {
+    let (tx, rx) = sync_channel(1);
+    let handler = RcBlock::new(move |error: *mut NSError| {
+        let result = if error.is_null() {
+            Ok(())
+        } else {
+            Err(error_message(unsafe { &*error }))
+        };
+        let _ = tx.send(result);
+    });
+    (handler, rx)
 }
 
 impl ImplVideoRecorder {
@@ -448,7 +526,8 @@ impl ImplVideoRecorder {
         display_height: u32,
         scale_factor: f32,
         options: VideoRecorderOptions,
-    ) -> XCapResult<(Self, Receiver<Frame>)> {
+        fps_cap: Option<u32>,
+    ) -> XCapResult<(Self, crate::FrameReceiver)> {
         let created = Instant::now();
         let content = shareable_content()?;
         // Excluding the calling process's windows keeps the recorder itself out
@@ -529,14 +608,15 @@ impl ImplVideoRecorder {
             _ => (pixel_width, pixel_height),
         };
 
-        let (tx, rx) = sync_channel(4);
-        let running = Arc::new(AtomicBool::new(false));
-        // HDR streaming needs Apple Silicon and macOS 15; asking on an older
-        // Mac silently keeps the SDR stream, so only build the lookup when the
-        // frames can actually arrive as RGhA.
         let hdr_enabled = options.dynamic_range == DynamicRange::Hdr && hdr::supported();
         let srgb_lut = hdr_enabled.then(hdr::srgb_to_linear_lut);
-        let output = StreamOutput::new(tx, running.clone(), created, hdr_enabled, srgb_lut);
+        let channel_cap = options.channel_capacity.map(|c| c.clamp(1, 16));
+        let (gate, rx) = DeliveryGate::new(
+            channel_cap.unwrap_or(1),
+            fps_cap,
+            options.buffer_pool.clone(),
+        );
+        let running = Arc::new(AtomicBool::new(false));
         let queue = DispatchQueue::new("XCapStreamOutput", DispatchQueueAttr::SERIAL);
 
         unsafe {
@@ -559,8 +639,16 @@ impl ImplVideoRecorder {
             configuration.setSourceRect(source_rect);
             configuration.setScalesToFit(false);
             configuration.setShowsCursor(options.captures_cursor);
-            configuration.setQueueDepth(5);
-            configuration.setMinimumFrameInterval(CMTime::new(1, options.fps.clamp(1, 60) as i32));
+            configuration.setQueueDepth(if channel_cap.is_some_and(|c| c <= 2) {
+                3
+            } else if fps_cap.is_none_or(|fps| fps > 60) {
+                8
+            } else {
+                5
+            });
+            if let Some(fps) = fps_cap {
+                configuration.setMinimumFrameInterval(CMTime::new(1, fps as i32));
+            }
 
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
@@ -569,21 +657,17 @@ impl ImplVideoRecorder {
                 None,
             );
 
-            let protocol: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
-            stream
-                .addStreamOutput_type_sampleHandlerQueue_error(
-                    protocol,
-                    SCStreamOutputType::Screen,
-                    Some(&queue),
-                )
-                .map_err(|error| XCapError::new(error_message(&error)))?;
-
             Ok((
                 ImplVideoRecorder {
                     stream,
-                    _output: output,
-                    _queue: queue.into(),
+                    output: Arc::new(Mutex::new(None)),
+                    queue: queue.into(),
+                    created,
+                    buffer_pool: options.buffer_pool.clone(),
+                    srgb_lut,
                     running,
+                    gate,
+                    lifecycle: Arc::new(Mutex::new(CaptureState::Stopped)),
                 },
                 rx,
             ))
@@ -591,62 +675,190 @@ impl ImplVideoRecorder {
     }
 
     pub fn start(&self) -> XCapResult<()> {
+        let mut state = self.lifecycle.lock()?;
+        match &*state {
+            CaptureState::Running => return Ok(()),
+            CaptureState::Stopped => self.remove_output()?,
+            CaptureState::CompletionLost(operation) => {
+                return Err(CaptureState::completion_lost_error(operation));
+            }
+            _ => {
+                return Err(XCapError::new(
+                    "ScreenCaptureKit operation pending; call stop before restarting",
+                ));
+            }
+        }
+        let generation = self.gate.start();
+        let output = StreamOutput::new(
+            self.running.clone(),
+            self.gate.clone(),
+            generation,
+            self.created,
+            self.buffer_pool.clone(),
+            self.srgb_lut,
+        );
+        let protocol: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
+        if let Err(error) = unsafe {
+            self.stream.addStreamOutput_type_sampleHandlerQueue_error(
+                protocol,
+                SCStreamOutputType::Screen,
+                Some(&self.queue),
+            )
+        } {
+            self.gate.stop();
+            return Err(XCapError::new(error_message(&error)));
+        }
+        *self.output.lock()? = Some(output);
         self.running.store(true, Ordering::Release);
-        let (tx, rx) = sync_channel::<Result<(), String>>(1);
-        let handler = RcBlock::new(move |error: *mut NSError| {
-            let result = if error.is_null() {
-                Ok(())
-            } else {
-                Err(error_message(unsafe { &*error }))
-            };
-            let _ = tx.send(result);
-        });
+        let (handler, completion) = capture_completion();
         unsafe {
             self.stream
                 .startCaptureWithCompletionHandler(Some(&handler))
         };
-
-        match rx.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(())) => Ok(()),
+        // Let the channel disconnect if ScreenCaptureKit releases its callback.
+        drop(handler);
+        *state = CaptureState::Starting(completion);
+        match state.wait_for_completion(START_TIMEOUT) {
+            Ok(Ok(())) => {
+                *state = CaptureState::Running;
+                Ok(())
+            }
             Ok(Err(message)) => {
+                self.gate.stop();
                 self.running.store(false, Ordering::Release);
+                *state = CaptureState::Stopped;
+                self.remove_output()?;
                 Err(XCapError::new(message))
             }
-            Err(_) => {
+            Err(error) => {
+                self.gate.stop();
                 self.running.store(false, Ordering::Release);
-                Err(XCapError::new("ScreenCaptureKit did not start in time"))
+                Err(error)
             }
         }
     }
 
     pub fn stop(&self) -> XCapResult<()> {
+        let mut state = self.lifecycle.lock()?;
+        self.gate.stop();
         self.running.store(false, Ordering::Release);
-        let (tx, rx) = sync_channel(1);
-        let handler = RcBlock::new(move |error: *mut NSError| {
-            let result = if error.is_null() {
-                Ok(())
-            } else {
-                Err(error_message(unsafe { &*error }))
-            };
-            let _ = tx.send(result);
-        });
-        unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&handler)) };
-        match rx.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(XCapError::new(message)),
-            Err(RecvTimeoutError::Timeout) => {
-                Err(XCapError::new("ScreenCaptureKit did not stop in time"))
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(XCapError::new(
-                "ScreenCaptureKit stop completion was dropped",
-            )),
+
+        if let CaptureState::CompletionLost(operation) = &*state {
+            return Err(CaptureState::completion_lost_error(operation));
         }
+        if matches!(*state, CaptureState::Starting(_)) {
+            *state = match state.wait_for_completion(START_TIMEOUT)? {
+                Ok(()) => CaptureState::Running,
+                Err(_) => CaptureState::Stopped,
+            };
+        }
+
+        if matches!(*state, CaptureState::Running | CaptureState::StopFailed) {
+            let (handler, completion) = capture_completion();
+            unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&handler)) };
+            drop(handler);
+            *state = CaptureState::Stopping(completion);
+        }
+
+        if matches!(*state, CaptureState::Stopping(_)) {
+            match state.wait_for_completion(START_TIMEOUT)? {
+                Ok(()) => *state = CaptureState::Stopped,
+                Err(message) => {
+                    *state = CaptureState::StopFailed;
+                    return Err(XCapError::new(message));
+                }
+            }
+        }
+        self.remove_output()
+    }
+
+    fn remove_output(&self) -> XCapResult<()> {
+        let mut output = self.output.lock()?;
+        if let Some(current) = output.as_deref() {
+            let protocol: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(current);
+            unsafe {
+                self.stream
+                    .removeStreamOutput_type_error(protocol, SCStreamOutputType::Screen)
+            }
+            .map_err(|error| XCapError::new(error_message(&error)))?;
+            *output = None;
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_start_can_complete_after_a_timeout() {
+        let (tx, rx) = sync_channel(1);
+        let mut state = CaptureState::Starting(rx);
+        let error = state.wait_for_completion(Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("startup is still unconfirmed"));
+        tx.send(Ok(())).unwrap();
+        assert_eq!(state.wait_for_completion(Duration::ZERO).unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn dropped_completion_callback_records_terminal_state() {
+        for (operation, pending) in [
+            (
+                "startup",
+                CaptureState::Starting as fn(Completion) -> CaptureState,
+            ),
+            ("shutdown", CaptureState::Stopping),
+        ] {
+            let (handler, completion) = capture_completion();
+            drop(handler);
+            let mut state = pending(completion);
+            let error = state.wait_for_completion(Duration::ZERO).unwrap_err();
+            assert!(matches!(state, CaptureState::CompletionLost(name) if name == operation));
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "ScreenCaptureKit {operation} completion channel disconnected; create a new recorder"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn bgra_to_rgba_handles_padding_tails_and_pool_reuse() {
+        let pool = FrameBufferPool::new(2);
+        for width in [1usize, 15, 16, 17, 33] {
+            let height = 3;
+            let row_len = width * 4;
+            let stride = row_len + 12;
+            let mut src = vec![0xAAu8; stride * height];
+            let mut expected = Vec::with_capacity(row_len * height);
+            for y in 0..height {
+                for x in 0..width {
+                    let b = ((x * 7 + y * 13) & 0xff) as u8;
+                    let g = ((x * 11 + y * 5 + 40) & 0xff) as u8;
+                    let r = ((x * 19 + y * 3 + 90) & 0xff) as u8;
+                    let a = ((x + y + 200) & 0xff) as u8;
+                    let off = y * stride + x * 4;
+                    src[off..off + 4].copy_from_slice(&[b, g, r, a]);
+                    expected.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+
+            let out = bgra_to_rgba_into(&src, width, height, stride, Some(&pool));
+            assert_eq!(out, expected, "width={width}");
+            let ptr = out.as_ptr();
+            pool.recycle(out);
+
+            let reused = bgra_to_rgba_into(&src, width, height, stride, Some(&pool));
+            assert_eq!(reused, expected, "width={width}");
+            assert_eq!(
+                reused.as_ptr(),
+                ptr,
+                "expected buffer reuse for width={width}"
+            );
+        }
+    }
 
     #[test]
     fn biplanar_video_range_black_white_and_neutral_decode_to_rgba() {

@@ -29,6 +29,7 @@ use windows::{
             Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
             Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS},
         },
+        UI::HiDpi::{PROCESS_DPI_AWARENESS, PROCESS_DPI_UNAWARE},
     },
     core::{HRESULT, Interface, PCWSTR, s, w},
 };
@@ -91,11 +92,16 @@ pub(super) fn bgra_to_rgba(mut buffer: Vec<u8>) -> Vec<u8> {
     buffer
 }
 
-// 定义 GetProcessDpiAwareness 函数的类型
 type GetProcessDpiAwareness =
-    unsafe extern "system" fn(hprocess: HANDLE, value: *mut u32) -> HRESULT;
+    unsafe extern "system" fn(hprocess: HANDLE, value: *mut PROCESS_DPI_AWARENESS) -> HRESULT;
 
 pub(super) fn get_process_is_dpi_awareness(process: HANDLE) -> XCapResult<bool> {
+    Ok(get_process_dpi_awareness(process)? != PROCESS_DPI_UNAWARE)
+}
+
+pub(super) fn get_process_dpi_awareness(process: HANDLE) -> XCapResult<PROCESS_DPI_AWARENESS> {
+    // SAFETY: Shcore stays loaded through the call, and the resolved export
+    // takes a process handle and a writable PROCESS_DPI_AWARENESS output.
     unsafe {
         let scope_guard_hmodule = load_library(w!("Shcore.dll"))?;
 
@@ -107,12 +113,11 @@ pub(super) fn get_process_is_dpi_awareness(process: HANDLE) -> XCapResult<bool> 
         let get_process_dpi_awareness: GetProcessDpiAwareness =
             mem::transmute(get_process_dpi_awareness_proc_address);
 
-        let mut process_dpi_awareness = 0;
+        let mut process_dpi_awareness = PROCESS_DPI_UNAWARE;
         // https://learn.microsoft.com/zh-cn/windows/win32/api/shellscalingapi/nf-shellscalingapi-getprocessdpiawareness
         get_process_dpi_awareness(process, &mut process_dpi_awareness).ok()?;
 
-        // 当前进程不感知 DPI，则回退到 GetDeviceCaps 获取 DPI
-        Ok(process_dpi_awareness != 0)
+        Ok(process_dpi_awareness)
     }
 }
 
@@ -290,6 +295,7 @@ pub(super) fn texture_to_frame(
     y: u32,
     width: u32,
     height: u32,
+    pool: Option<&crate::FrameBufferPool>,
 ) -> XCapResult<Frame> {
     unsafe {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
@@ -345,17 +351,16 @@ pub(super) fn texture_to_frame(
             Some(&mut mapped),
         )?;
 
-        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        let len = (width as usize) * (height as usize) * 4;
+        let mut bgra = pool.map_or_else(|| Vec::with_capacity(len), |pool| pool.take(len));
         let src_ptr = mapped.pData as *const u8;
 
         for row in 0..height {
             let src_offset = (row * mapped.RowPitch) as usize;
-            let dst_offset = (row * width * 4) as usize;
-
             let src_slice =
                 std::slice::from_raw_parts(src_ptr.add(src_offset), (width * 4) as usize);
 
-            bgra[dst_offset..dst_offset + (width * 4) as usize].copy_from_slice(src_slice);
+            bgra.extend_from_slice(src_slice);
         }
 
         d3d_context.Unmap(Some(&resource), 0);

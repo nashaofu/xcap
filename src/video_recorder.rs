@@ -1,15 +1,11 @@
 use std::{
-    sync::{
-        Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 
-#[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-use std::sync::{Arc, atomic::AtomicUsize};
-
 use crate::{HdrImage, XCapResult, platform::impl_video_recorder::ImplVideoRecorder};
+
+const MAX_FPS: u32 = 360;
 
 /// A rectangle in monitor units, the same space as [`crate::Monitor::capture_region`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,10 +51,72 @@ pub enum DynamicRange {
     Hdr,
 }
 
+/// Thread-safe pool of reusable RGBA frame byte buffers.
+///
+/// Callers such as scroll capture can pass a shared pool into
+/// [`VideoRecorderOptions::buffer_pool`] and call [`Self::recycle`] once a
+/// captured frame buffer is no longer needed, avoiding repeated large heap
+/// allocations and zero-initialization on every frame.
+#[derive(Clone, Debug)]
+pub struct FrameBufferPool {
+    buffers: Arc<Mutex<(Vec<Vec<u8>>, Option<usize>)>>,
+    max_buffers: usize,
+}
+
+impl FrameBufferPool {
+    pub fn new(max_buffers: usize) -> Self {
+        Self {
+            buffers: Arc::new(Mutex::new((Vec::with_capacity(max_buffers), None))),
+            max_buffers,
+        }
+    }
+
+    /// Take a cleared buffer with at least `len` bytes of capacity, or
+    /// allocate a fresh `Vec::with_capacity(len)`.
+    pub fn take(&self, len: usize) -> Vec<u8> {
+        let mut guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+        guard.1 = Some(len);
+        if let Some(index) = guard
+            .0
+            .iter()
+            .position(|buf| buf.capacity() >= len && buf.capacity() <= len.saturating_mul(2))
+        {
+            return guard.0.swap_remove(index);
+        }
+        drop(guard);
+        Vec::with_capacity(len)
+    }
+
+    /// Return a consumed buffer to the pool, evicting an older buffer if full.
+    pub fn recycle(&self, mut buf: Vec<u8>) {
+        if self.max_buffers == 0 || buf.capacity() == 0 {
+            return;
+        }
+        let mut guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.0.len() == self.max_buffers {
+            let wanted = guard.1;
+            let suitable = |capacity: usize| {
+                wanted.is_some_and(|len| capacity >= len && capacity <= len.saturating_mul(2))
+            };
+            if !suitable(buf.capacity()) && guard.0.iter().any(|idle| suitable(idle.capacity())) {
+                return;
+            }
+            let index = guard
+                .0
+                .iter()
+                .position(|idle| !suitable(idle.capacity()))
+                .unwrap_or(0);
+            guard.0.remove(index);
+        }
+        buf.clear();
+        guard.0.push(buf);
+    }
+}
+
 /// Options for [`crate::Monitor::video_recorder_with_options`].
 #[derive(Debug, Clone)]
 pub struct VideoRecorderOptions {
-    /// Upper bound on the delivered frame rate, clamped to `1..=60`.
+    /// Upper bound on the sustained frame rate delivered by [`FrameReceiver`], clamped to `1..=360`.
     pub fps: u32,
     /// Sub-rectangle of the monitor to record, in monitor units.
     /// `None` records the whole monitor.
@@ -76,6 +134,13 @@ pub struct VideoRecorderOptions {
     pub output_size: OutputSize,
     /// Ask for extended-range frames. See [`DynamicRange`].
     pub dynamic_range: DynamicRange,
+    /// Channel capacity, clamped to 1..=16 when set. Supported on macOS and Windows.
+    /// When full, the oldest queued frame is replaced by the newest.
+    /// The default capacity is one frame.
+    /// Stopping clears queued frames.
+    pub channel_capacity: Option<usize>,
+    /// Buffer reuse on macOS and Windows.
+    pub buffer_pool: Option<FrameBufferPool>,
 }
 
 impl Default for VideoRecorderOptions {
@@ -87,14 +152,22 @@ impl Default for VideoRecorderOptions {
             excludes_own_windows: true,
             output_size: OutputSize::Native,
             dynamic_range: DynamicRange::Sdr,
+            channel_capacity: None,
+            buffer_pool: None,
         }
     }
 }
 
 impl VideoRecorderOptions {
+    /// Set the frame-rate cap, clamped to `1..=360`.
     pub fn fps(mut self, fps: u32) -> Self {
-        self.fps = fps.clamp(1, 60);
+        self.fps = fps.clamp(1, MAX_FPS);
         self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pub(crate) fn frame_rate_cap(&self) -> u32 {
+        self.fps.clamp(1, MAX_FPS)
     }
 
     pub fn region(mut self, region: CaptureRegion) -> Self {
@@ -118,88 +191,288 @@ impl VideoRecorderOptions {
         self.output_size = output_size;
         self
     }
-
     pub fn dynamic_range(mut self, dynamic_range: DynamicRange) -> Self {
         self.dynamic_range = dynamic_range;
         self
     }
+
+    /// Set the channel capacity, clamped to 1..=16. Supported on macOS and
+    /// Windows (DXGI and WGC). The default capacity is one frame.
+    /// Stopping clears queued frames; full queues replace the oldest frame.
+    pub fn channel_capacity(mut self, capacity: usize) -> Self {
+        self.channel_capacity = Some(capacity.clamp(1, 16));
+        self
+    }
+
+    /// Reuse buffers on macOS and Windows.
+    /// Recycle `frame.raw` after consuming each frame to enable reuse.
+    pub fn buffer_pool(mut self, pool: FrameBufferPool) -> Self {
+        self.buffer_pool = Some(pool);
+        self
+    }
 }
 
+/// Receiver for video frames. A full queue discards its oldest frame.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub type FrameReceiver = std::sync::mpsc::Receiver<Frame>;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Debug)]
+pub struct FrameReceiver {
+    shared: Arc<FrameQueue>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug)]
+struct FrameQueue {
+    state: Mutex<FrameQueueState>,
+    changed: Condvar,
+    capacity: usize,
+    interval: Duration,
+    pool: Option<FrameBufferPool>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl FrameQueue {
+    fn delivery_wait(
+        &self,
+        now: std::time::Instant,
+        next_delivery_at: &mut Option<std::time::Instant>,
+    ) -> Duration {
+        if self.interval.is_zero() {
+            return Duration::ZERO;
+        }
+        let Some(deadline) = *next_delivery_at else {
+            *next_delivery_at = Some(now + self.interval);
+            return Duration::ZERO;
+        };
+        if now < deadline {
+            return deadline.duration_since(now);
+        }
+        let tolerance = Duration::from_millis(1).min(self.interval / 2);
+        // Keep the cadence through small wakeup delays. After a long gap,
+        // discard missed slots so they cannot be delivered as a burst.
+        *next_delivery_at = Some((deadline + self.interval).max(now + (self.interval - tolerance)));
+        Duration::ZERO
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Default)]
+struct FrameQueueState {
+    frames: std::collections::VecDeque<Frame>,
+    generation: u64,
+    running: bool,
+    receiver_alive: bool,
+    closed: bool,
+    next_delivery_at: Option<std::time::Instant>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl FrameReceiver {
+    pub fn recv(&self) -> Result<Frame, std::sync::mpsc::RecvError> {
+        self.receive(None).map_err(|_| std::sync::mpsc::RecvError)
+    }
+
+    pub fn try_recv(&self) -> Result<Frame, std::sync::mpsc::TryRecvError> {
+        self.recv_timeout(Duration::ZERO)
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => std::sync::mpsc::TryRecvError::Empty,
+                std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                    std::sync::mpsc::TryRecvError::Disconnected
+                }
+            })
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Frame, std::sync::mpsc::RecvTimeoutError> {
+        self.receive(std::time::Instant::now().checked_add(timeout))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Frame> + '_ {
+        std::iter::from_fn(|| self.recv().ok())
+    }
+
+    pub fn try_iter(&self) -> impl Iterator<Item = Frame> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
+
+    fn receive(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Frame, std::sync::mpsc::RecvTimeoutError> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = std::time::Instant::now();
+            let until_frame = if state.frames.is_empty() {
+                None
+            } else {
+                let wait = self.shared.delivery_wait(now, &mut state.next_delivery_at);
+                if wait.is_zero() {
+                    return Ok(state.frames.pop_front().unwrap());
+                }
+                Some(wait)
+            };
+            if state.closed && state.frames.is_empty() {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let remaining = deadline.map(|d| d.saturating_duration_since(now));
+            if remaining == Some(Duration::ZERO) {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let wait = match (remaining, until_frame) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            state = if let Some(wait) = wait {
+                self.shared
+                    .changed
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                self.shared
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner())
+            };
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for FrameReceiver {
+    fn drop(&mut self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.receiver_alive = false;
+        state.frames.clear();
+        self.shared.changed.notify_all();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug)]
+pub(crate) struct DeliveryGate {
+    shared: Arc<FrameQueue>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl DeliveryGate {
+    pub fn new(
+        capacity: usize,
+        fps_cap: Option<u32>,
+        pool: Option<FrameBufferPool>,
+    ) -> (Arc<Self>, FrameReceiver) {
+        let interval = fps_cap.map_or(Duration::ZERO, |fps| {
+            Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(fps)))
+        });
+        let shared = Arc::new(FrameQueue {
+            state: Mutex::new(FrameQueueState {
+                receiver_alive: true,
+                ..Default::default()
+            }),
+            changed: Condvar::new(),
+            capacity,
+            interval,
+            pool,
+        });
+        (
+            Arc::new(Self {
+                shared: shared.clone(),
+            }),
+            FrameReceiver { shared },
+        )
+    }
+    pub fn start(&self) -> u64 {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.running = true;
+        state.next_delivery_at = None;
+        self.shared.changed.notify_all();
+        state.generation
+    }
+    pub fn stop(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+        while let Some(frame) = state.frames.pop_front() {
+            if let Some(pool) = &self.shared.pool {
+                pool.recycle(frame.raw);
+            }
+        }
+    }
+    #[cfg(all(target_os = "windows", not(feature = "wgc")))]
+    pub fn wait_for_generation(&self) -> Option<u64> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self
+            .shared
+            .changed
+            .wait_while(state, |s| !s.running && !s.closed && s.receiver_alive)
+            .unwrap_or_else(|e| e.into_inner());
+        (!state.closed && state.receiver_alive).then_some(state.generation)
+    }
+
+    #[cfg(all(target_os = "windows", not(feature = "wgc")))]
+    pub fn is_connected(&self) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.closed && state.receiver_alive
+    }
+
+    #[cfg(all(target_os = "windows", feature = "wgc"))]
+    pub fn is_running(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running
+    }
+
+    pub fn close(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.shared.changed.notify_all();
+    }
+
+    pub fn deliver(&self, generation: u64, frame: Frame) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || !state.running || state.generation != generation || !state.receiver_alive
+        {
+            if let Some(pool) = &self.shared.pool {
+                pool.recycle(frame.raw);
+            }
+            return;
+        }
+        if state.frames.len() == self.shared.capacity {
+            if let Some(old) = state.frames.pop_front() {
+                if let Some(pool) = &self.shared.pool {
+                    pool.recycle(old.raw);
+                }
+            }
+        }
+        state.frames.push_back(frame);
+        self.shared.changed.notify_all();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for DeliveryGate {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    /// RGBA pixels, `width * height * 4` bytes. Empty for an HDR frame.
+    /// RGBA pixels, `width * height * 4` bytes.
     pub raw: Vec<u8>,
-    /// The same frame as linear scRGB half-float samples, when the recorder
-    /// actually delivered extended-range frames.
+    /// Linear scRGB pixels for HDR frames. HDR frames have an empty [`Self::raw`].
     pub hdr: Option<HdrImage>,
     /// Time since the recorder was created.
     pub timestamp: Duration,
-    /// Released when the receiver drops the frame, including decode failures.
-    ///
-    /// Note: on Windows HDR recording, cloning a [`Frame`] also retains its
-    /// queue permit until every clone is dropped.
-    #[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-    queue_permit: Option<QueuePermit>,
-}
-
-impl Clone for Frame {
-    fn clone(&self) -> Self {
-        Self {
-            width: self.width,
-            height: self.height,
-            raw: self.raw.clone(),
-            hdr: self.hdr.clone(),
-            timestamp: self.timestamp,
-            #[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-            queue_permit: self.queue_permit.clone(),
-        }
-    }
-}
-
-#[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-#[derive(Debug)]
-pub(crate) struct QueuePermit {
-    depth: Arc<AtomicUsize>,
-}
-
-#[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-impl QueuePermit {
-    pub(crate) fn acquire(depth: Arc<AtomicUsize>, capacity: usize) -> Option<Self> {
-        let mut current = depth.load(Ordering::Relaxed);
-        loop {
-            if current >= capacity {
-                return None;
-            }
-            match depth.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Self { depth }),
-                Err(actual) => current = actual,
-            }
-        }
-    }
-}
-
-#[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-impl Clone for QueuePermit {
-    fn clone(&self) -> Self {
-        self.depth.fetch_add(1, Ordering::Relaxed);
-        Self {
-            depth: self.depth.clone(),
-        }
-    }
-}
-
-#[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-impl Drop for QueuePermit {
-    fn drop(&mut self) {
-        self.depth.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 impl Frame {
@@ -210,8 +483,6 @@ impl Frame {
             raw,
             hdr: None,
             timestamp: Duration::ZERO,
-            #[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-            queue_permit: None,
         }
     }
 
@@ -222,8 +493,6 @@ impl Frame {
             raw,
             hdr: None,
             timestamp,
-            #[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-            queue_permit: None,
         }
     }
 
@@ -234,15 +503,7 @@ impl Frame {
             raw: Vec::new(),
             hdr: Some(hdr),
             timestamp,
-            #[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-            queue_permit: None,
         }
-    }
-
-    #[cfg(any(all(target_os = "windows", not(feature = "wgc")), test))]
-    pub(crate) fn with_queue_permit(mut self, permit: QueuePermit) -> Self {
-        self.queue_permit = Some(permit);
-        self
     }
 }
 
@@ -250,7 +511,6 @@ impl Frame {
 #[derive(Debug)]
 pub(crate) struct RecorderWaker {
     parking: Mutex<bool>,
-    stopped: AtomicBool,
     condvar: Condvar,
 }
 
@@ -259,7 +519,6 @@ impl RecorderWaker {
     pub fn new() -> Self {
         Self {
             parking: Mutex::new(true),
-            stopped: AtomicBool::new(false),
             condvar: Condvar::new(),
         }
     }
@@ -279,54 +538,13 @@ impl RecorderWaker {
         Ok(())
     }
     #[allow(dead_code)]
-    pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
-    }
-    #[allow(dead_code)]
-    pub fn shutdown(&self) -> XCapResult<()> {
-        let mut parking = self.parking.lock()?;
-        *parking = false;
-        self.stopped.store(true, Ordering::Release);
-        self.condvar.notify_all();
-
-        Ok(())
-    }
-    #[allow(dead_code)]
     pub fn wait(&self) -> XCapResult<()> {
         let mut parking = self.parking.lock()?;
-        while *parking && !self.stopped.load(Ordering::Acquire) {
+        while *parking {
             parking = self.condvar.wait(parking)?;
         }
 
         Ok(())
-    }
-    #[allow(dead_code)]
-    pub fn wait_active(&self) -> XCapResult<bool> {
-        self.wait()?;
-        Ok(!self.stopped.load(Ordering::Acquire))
-    }
-    #[allow(dead_code)]
-    pub fn wait_timeout(&self, duration: Duration) -> XCapResult<bool> {
-        if self.stopped.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        if duration.is_zero() {
-            return Ok(!self.stopped.load(Ordering::Acquire));
-        }
-        let deadline = std::time::Instant::now() + duration;
-        let mut parking = self.parking.lock()?;
-        while !self.stopped.load(Ordering::Acquire) {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let (next_guard, result) = self.condvar.wait_timeout(parking, remaining)?;
-            parking = next_guard;
-            if result.timed_out() {
-                break;
-            }
-        }
-        Ok(!self.stopped.load(Ordering::Acquire))
     }
 }
 
@@ -357,27 +575,224 @@ mod tests {
     use super::*;
 
     #[test]
-    fn queue_permits_track_queued_and_cloned_frames() {
-        let depth = Arc::new(AtomicUsize::new(0));
-        let first = QueuePermit::acquire(depth.clone(), 2).unwrap();
-        let second = QueuePermit::acquire(depth.clone(), 2).unwrap();
-        assert!(QueuePermit::acquire(depth.clone(), 2).is_none());
-        let cloned = second.clone();
-        drop(second);
-        assert_eq!(depth.load(Ordering::Relaxed), 2);
-        drop(cloned);
-        assert_eq!(depth.load(Ordering::Relaxed), 1);
-        drop(first);
-        assert_eq!(depth.load(Ordering::Relaxed), 0);
+    fn frame_rate_cap_preserves_zero_and_supports_high_frame_rates() {
+        let mut options = VideoRecorderOptions::default();
+        assert_eq!(options.frame_rate_cap(), 60);
+        options.fps = 0;
+        assert_eq!(options.frame_rate_cap(), 1);
+        options.fps = u32::MAX;
+        assert_eq!(options.frame_rate_cap(), 360);
+        assert_eq!(options.clone().fps(0).fps, 1);
+        assert_eq!(options.clone().fps(240).fps, 240);
+        assert_eq!(options.fps(u32::MAX).fps, 360);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn pacing_delivers_near_the_cap_with_a_faster_source() {
+        let wake_delay = Duration::from_micros(200);
+        let run_time = Duration::from_secs(10);
+        let start = std::time::Instant::now();
+        for (source_micros, fps_cap, round_wait_to_millis) in [
+            (2500, Some(360), false),
+            (2500, Some(360), true),
+            (2000, Some(360), true),
+            (2500, None, false),
+        ] {
+            let source_interval = Duration::from_micros(source_micros);
+            let (gate, _) = DeliveryGate::new(1, fps_cap, None);
+            let mut next_delivery_at = None;
+            let mut next_source_frame = start;
+            let mut wake_at = None;
+            let mut delivered = 0;
+
+            loop {
+                // A new frame replaces any pending frame. A timed wake can also
+                // deliver a pending frame between source arrivals.
+                let now = wake_at.map_or(next_source_frame, |wake| next_source_frame.min(wake));
+                let elapsed = now.duration_since(start);
+                if elapsed >= run_time {
+                    break;
+                }
+                if now == next_source_frame {
+                    next_source_frame += source_interval;
+                }
+                let wait = gate.shared.delivery_wait(now, &mut next_delivery_at);
+                if wait.is_zero() {
+                    delivered += 1;
+                    wake_at = None;
+                    if let Some(fps) = fps_cap {
+                        assert!(
+                            (delivered - 1) * 1_000_000_000 <= elapsed.as_nanos() * u128::from(fps)
+                        );
+                    }
+                } else {
+                    let timer_wait = if round_wait_to_millis {
+                        // Model the millisecond timeout of a Windows condition variable.
+                        Duration::from_millis(wait.as_nanos().div_ceil(1_000_000) as u64)
+                    } else {
+                        wait + wake_delay
+                    };
+                    wake_at = Some(now + timer_wait);
+                }
+            }
+
+            if let Some(fps) = fps_cap {
+                let expected = u128::from(fps) * u128::from(run_time.as_secs());
+                // Allow up to 2% throughput loss from millisecond rounding.
+                let minimum = if round_wait_to_millis {
+                    (expected * 98).div_ceil(100)
+                } else {
+                    expected - 1
+                };
+                assert!(
+                    (minimum..=expected).contains(&delivered),
+                    "delivered {delivered} frames, expected {minimum}..={expected} \
+                     (source interval: {source_micros} µs, millisecond timeout: {round_wait_to_millis})"
+                );
+            } else {
+                assert_eq!(delivered, run_time.as_nanos() / source_interval.as_nanos());
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn pacing_absorbs_wakeup_jitter_without_bursting_after_idle() {
+        let (gate, _) = DeliveryGate::new(1, Some(100), None);
+        let start = std::time::Instant::now();
+        let mut deadline = None;
+        let mut wait_at = |millis| {
+            gate.shared
+                .delivery_wait(start + Duration::from_millis(millis), &mut deadline)
+        };
+
+        assert_eq!(wait_at(0), Duration::ZERO);
+        assert_eq!(wait_at(9), Duration::from_millis(1));
+        assert_eq!(wait_at(11), Duration::ZERO);
+        assert_eq!(wait_at(20), Duration::ZERO);
+        assert_eq!(wait_at(1000), Duration::ZERO);
+        assert_eq!(wait_at(1000), Duration::from_millis(9));
     }
 
     #[test]
-    fn receiving_a_frame_releases_its_queue_permit() {
-        let depth = Arc::new(AtomicUsize::new(0));
-        let permit = QueuePermit::acquire(depth.clone(), 1).unwrap();
-        let frame = Frame::new(1, 1, vec![0; 4]).with_queue_permit(permit);
-        assert_eq!(depth.load(Ordering::Relaxed), 1);
-        drop(frame);
-        assert_eq!(depth.load(Ordering::Relaxed), 0);
+    fn pool_preserves_buffers_for_other_sizes() {
+        let pool = FrameBufferPool::new(2);
+        let small = Vec::with_capacity(128);
+        let large = Vec::with_capacity(1024);
+        let small_ptr = small.as_ptr();
+        let large_ptr = large.as_ptr();
+        pool.recycle(small);
+        pool.recycle(large);
+        let reused_small = pool.take(128);
+        let reused_large = pool.take(1024);
+        assert_eq!(reused_small.as_ptr(), small_ptr);
+        assert_eq!(reused_large.as_ptr(), large_ptr);
+    }
+
+    #[test]
+    fn pool_adapts_when_size_changes_and_pool_is_full() {
+        let pool = FrameBufferPool::new(1);
+        pool.recycle(Vec::with_capacity(128));
+        let large = pool.take(1024);
+        let ptr = large.as_ptr();
+        pool.recycle(large);
+        let reused = pool.take(1024);
+        assert_eq!(reused.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn newer_buffer_is_kept_when_an_old_buffer_returns_first() {
+        let pool = FrameBufferPool::new(1);
+        let old = Vec::with_capacity(128);
+        let large = pool.take(1024);
+        let ptr = large.as_ptr();
+        pool.recycle(old);
+        pool.recycle(large);
+        let reused = pool.take(1024);
+        assert_eq!(reused.as_ptr(), ptr);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn queue_retains_latest_and_clears_on_stop() {
+        let (gate, rx) = DeliveryGate::new(1, None, None);
+        let generation = gate.start();
+        gate.deliver(generation, Frame::new(1, 1, vec![1; 4]));
+        gate.deliver(generation, Frame::new(1, 1, vec![2; 4]));
+        assert_eq!(rx.try_recv().unwrap().raw, vec![2; 4]);
+        gate.deliver(generation, Frame::new(1, 1, vec![3; 4]));
+        gate.stop();
+        assert!(rx.try_recv().is_err());
+        let new_generation = gate.start();
+        gate.deliver(generation, Frame::new(1, 1, vec![4; 4]));
+        gate.deliver(new_generation, Frame::new(1, 1, vec![5; 4]));
+        assert_eq!(rx.try_recv().unwrap().raw, vec![5; 4]);
+    }
+
+    #[test]
+    fn old_buffer_returned_late_does_not_evict_current_size() {
+        let pool = FrameBufferPool::new(1);
+        let old = Vec::with_capacity(128);
+        let current = pool.take(1024);
+        let ptr = current.as_ptr();
+        pool.recycle(current);
+        pool.recycle(old);
+        let reused = pool.take(1024);
+        assert_eq!(reused.as_ptr(), ptr);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn rate_limit_delays_the_final_frame_without_another_capture() {
+        let interval = Duration::from_millis(10);
+        let (gate, rx) = DeliveryGate::new(1, Some(100), None);
+        let generation = gate.start();
+        gate.deliver(generation, Frame::new(1, 1, vec![1; 4]));
+        let before_first_receive = std::time::Instant::now();
+        rx.recv().unwrap();
+        gate.deliver(generation, Frame::new(1, 1, vec![2; 4]));
+        gate.deliver(generation, Frame::new(1, 1, vec![3; 4]));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap().raw,
+            vec![3; 4]
+        );
+        assert!(before_first_receive.elapsed() >= interval);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn explicitly_closing_a_live_producer_disconnects_receiver() {
+        let (gate, rx) = DeliveryGate::new(1, None, None);
+        gate.close();
+        assert_eq!(
+            rx.recv_timeout(Duration::ZERO).unwrap_err(),
+            std::sync::mpsc::RecvTimeoutError::Disconnected
+        );
+    }
+
+    #[test]
+    fn frame_buffer_pool_reuses_matching_buffers_and_caps_idle_count() {
+        let pool = FrameBufferPool::new(2);
+        let a = Vec::with_capacity(128);
+        let b = Vec::with_capacity(128);
+        let c = Vec::with_capacity(128);
+        pool.recycle(a);
+        pool.recycle(b);
+        pool.recycle(c);
+
+        let reused1 = pool.take(128);
+        let reused2 = pool.take(128);
+        assert!(reused1.capacity() >= 128 && reused2.capacity() >= 128);
+        assert!(reused1.as_ptr() != reused2.as_ptr());
+
+        // Mismatched capacities are not returned for this request.
+        pool.recycle(vec![1u8; 64]);
+        let larger = pool.take(128);
+        assert!(larger.capacity() >= 128);
+
+        pool.recycle(vec![0u8; 512]);
+        let smaller = pool.take(128);
+        assert!(smaller.capacity() <= 256);
     }
 }

@@ -34,6 +34,8 @@ pub use window::Window;
 pub use video_recorder::CaptureRegion;
 pub use video_recorder::DynamicRange;
 pub use video_recorder::Frame;
+pub use video_recorder::FrameBufferPool;
+pub use video_recorder::FrameReceiver;
 pub use video_recorder::OutputSize;
 pub use video_recorder::VideoRecorder;
 pub use video_recorder::VideoRecorderOptions;

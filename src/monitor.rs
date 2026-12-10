@@ -1,14 +1,11 @@
-use std::sync::mpsc::Receiver;
-
+use crate::FrameReceiver;
 use image::RgbaImage;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::HdrImage;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::video_recorder::VideoRecorderOptions;
-use crate::{
-    VideoRecorder, error::XCapResult, platform::impl_monitor::ImplMonitor, video_recorder::Frame,
-};
+use crate::{VideoRecorder, error::XCapResult, platform::impl_monitor::ImplMonitor};
 
 #[derive(Debug, Clone)]
 pub struct Monitor {
@@ -114,7 +111,7 @@ impl Monitor {
         self.impl_monitor.capture_image_hdr_with_preview()
     }
 
-    pub fn video_recorder(&self) -> XCapResult<(VideoRecorder, Receiver<Frame>)> {
+    pub fn video_recorder(&self) -> XCapResult<(VideoRecorder, FrameReceiver)> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.video_recorder_with_options(VideoRecorderOptions::default())
@@ -135,9 +132,33 @@ impl Monitor {
     pub fn video_recorder_with_options(
         &self,
         options: VideoRecorderOptions,
-    ) -> XCapResult<(VideoRecorder, Receiver<Frame>)> {
-        let (impl_video_recorder, receiver) = self.impl_monitor.video_recorder(options)?;
+    ) -> XCapResult<(VideoRecorder, FrameReceiver)> {
+        let fps_cap = options.frame_rate_cap();
+        self.video_recorder_with_frame_rate(options, Some(fps_cap))
+    }
 
+    /// Create a video recorder without an xcap frame-rate cap.
+    ///
+    /// This overrides `options.fps`. On macOS, ScreenCaptureKit uses its
+    /// maximum supported frame rate. DXGI uses the desktop update cadence. WGC
+    /// requests a 1 ms minimum update interval where supported and otherwise
+    /// uses the system default. Actual delivery depends on screen updates and
+    /// how fast frames can be captured and consumed.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub fn video_recorder_with_native_fps(
+        &self,
+        options: VideoRecorderOptions,
+    ) -> XCapResult<(VideoRecorder, FrameReceiver)> {
+        self.video_recorder_with_frame_rate(options, None)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn video_recorder_with_frame_rate(
+        &self,
+        options: VideoRecorderOptions,
+        fps_cap: Option<u32>,
+    ) -> XCapResult<(VideoRecorder, FrameReceiver)> {
+        let (impl_video_recorder, receiver) = self.impl_monitor.video_recorder(options, fps_cap)?;
         Ok((VideoRecorder::new(impl_video_recorder), receiver))
     }
 }

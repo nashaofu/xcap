@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use image::RgbaImage;
 use objc2_app_kit::NSWorkspace;
@@ -6,9 +7,8 @@ use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CGPoint, CGRect,
 };
 use objc2_core_graphics::{
-    CGDisplayBounds, CGMainDisplayID, CGPreflightScreenCaptureAccess, CGRectContainsPoint,
-    CGRectIntersectsRect, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
-    CGWindowListOption,
+    CGDisplayBounds, CGMainDisplayID, CGRectContainsPoint, CGRectIntersectsRect,
+    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
 };
 use objc2_foundation::{NSNumber, NSString};
 
@@ -22,6 +22,31 @@ pub(crate) struct ImplWindow {
 }
 
 unsafe impl Send for ImplWindow {}
+
+fn screen_capture_access() -> Option<bool> {
+    type Preflight = unsafe extern "C" fn() -> bool;
+    static PREFLIGHT: OnceLock<Option<Preflight>> = OnceLock::new();
+
+    let preflight = PREFLIGHT.get_or_init(|| {
+        // CoreGraphics is already linked. Resolve this macOS 10.15 symbol at runtime.
+        // SAFETY: The symbol name is NUL-terminated and RTLD_DEFAULT is a valid lookup handle.
+        let symbol = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"CGPreflightScreenCaptureAccess".as_ptr(),
+            )
+        };
+        if symbol.is_null() {
+            return None;
+        }
+
+        // SAFETY: The symbol has the C signature `bool (void)` and CoreGraphics stays loaded.
+        Some(unsafe { std::mem::transmute::<*mut c_void, Preflight>(symbol) })
+    });
+
+    // SAFETY: This CoreGraphics function takes no arguments and has no caller preconditions.
+    preflight.map(|preflight| unsafe { preflight() })
+}
 
 fn get_cf_dictionary_get_value(
     cf_dictionary: &CFDictionary,
@@ -159,14 +184,14 @@ impl ImplWindow {
     }
 
     pub fn all() -> XCapResult<Vec<ImplWindow>> {
-        unsafe {
-            if !CGPreflightScreenCaptureAccess() {
-                log::warn!(
-                    "Screen Recording permission not granted. \
-                     Grant access in System Settings > Privacy & Security > Screen Recording"
-                );
-            }
+        if screen_capture_access() == Some(false) {
+            log::warn!(
+                "Screen Recording permission not granted. \
+                 Grant access in System Settings > Privacy & Security > Screen Recording"
+            );
+        }
 
+        unsafe {
             let mut impl_window = Vec::new();
 
             // CGWindowListCopyWindowInfo 返回窗口顺序为从顶层到最底层

@@ -150,6 +150,12 @@ fn main() {
 `OutputSize::Logical` 让 ScreenCaptureKit 直接输出选区的点尺寸而非 Retina 物理
 像素尺寸；DXGI 会忽略该选项，因此调用方仍需保留 CPU 降采样兜底。
 
+显式帧率上限为 1 到 360 fps，传入 0 时按 1 fps 处理。使用
+`monitor.video_recorder_with_native_fps(options)` 让后端决定采集节奏。
+测试高刷显示器时，可让录制区域持续播放动态内容，再运行
+`cargo run --example monitor_record_options -- --native-fps --seconds 10`
+查看实际接收帧率。
+
 ```rust
 use std::time::{Duration, Instant};
 use xcap::{CaptureRegion, Monitor, OutputSize, VideoRecorderOptions};
