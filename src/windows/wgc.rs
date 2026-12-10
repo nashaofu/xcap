@@ -164,8 +164,9 @@ fn wgc_capture(item: &GraphicsCaptureItem, region: Option<CaptureRegion>) -> XCa
         inspectable.cast::<IDirect3DDevice>()?
     };
 
+    let mut last_read_error = None;
     while Instant::now() < deadline {
-        match capture_once(item, &device, size, region, deadline)? {
+        match capture_once(item, &device, size, region, deadline, &mut last_read_error)? {
             FrameRead::Complete(frame) => {
                 return RgbaImage::from_raw(frame.width, frame.height, frame.raw)
                     .ok_or(XCapError::new("RgbaImage::from_raw failed"));
@@ -174,11 +175,18 @@ fn wgc_capture(item: &GraphicsCaptureItem, region: Option<CaptureRegion>) -> XCa
             FrameRead::Pending => continue,
         }
     }
-    Err(capture_timeout())
+    Err(with_read_error(capture_timeout(), last_read_error.as_ref()))
 }
 
 fn capture_timeout() -> XCapError {
     XCapError::new("WGC did not deliver a complete frame within 3 seconds")
+}
+
+fn with_read_error(failure: XCapError, last_read_error: Option<&XCapError>) -> XCapError {
+    match last_read_error {
+        Some(error) => XCapError::new(format!("{failure}. Last frame read error: {error}")),
+        None => failure,
+    }
 }
 
 fn capture_once(
@@ -187,6 +195,7 @@ fn capture_once(
     size: SizeInt32,
     region: Option<CaptureRegion>,
     deadline: Instant,
+    last_read_error: &mut Option<XCapError>,
 ) -> XCapResult<FrameRead> {
     let frame_pool = guard(
         Direct3D11CaptureFramePool::CreateFreeThreaded(
@@ -235,31 +244,28 @@ fn capture_once(
     }
 
     session.StartCapture()?;
-    wait_for_frame(&receiver, deadline)
+    wait_for_frame(&receiver, deadline, last_read_error)
 }
 
 fn wait_for_frame(
     receiver: &Receiver<XCapResult<FrameRead>>,
     deadline: Instant,
+    last_read_error: &mut Option<XCapError>,
 ) -> XCapResult<FrameRead> {
-    let mut last_read_error = None;
     let failure = loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break capture_timeout();
         };
         match receiver.recv_timeout(remaining) {
             Ok(Ok(frame)) => return Ok(frame),
-            Ok(Err(error)) => last_read_error = Some(error),
+            Ok(Err(error)) => *last_read_error = Some(error),
             Err(RecvTimeoutError::Timeout) => break capture_timeout(),
             Err(RecvTimeoutError::Disconnected) => {
                 break XCapError::new("WGC frame callback disconnected before delivering a frame");
             }
         }
     };
-    Err(match last_read_error {
-        Some(error) => XCapError::new(format!("{failure}. Last frame read error: {error}")),
-        None => failure,
-    })
+    Err(with_read_error(failure, last_read_error.as_ref()))
 }
 
 pub(super) fn capture_monitor(
@@ -312,7 +318,11 @@ mod tests {
             .send(Ok(FrameRead::Complete(Frame::new(1, 1, vec![1; 4]))))
             .unwrap();
 
-        let result = wait_for_frame(&receiver, Instant::now() + Duration::from_secs(3));
+        let result = wait_for_frame(
+            &receiver,
+            Instant::now() + Duration::from_secs(3),
+            &mut None,
+        );
         assert!(matches!(result, Ok(FrameRead::Complete(frame)) if frame.raw == [1; 4]));
     }
 
@@ -323,10 +333,41 @@ mod tests {
         sender.send(Err(XCapError::new("latest failure"))).unwrap();
         drop(sender);
 
-        let Err(error) = wait_for_frame(&receiver, Instant::now() + Duration::from_secs(3)) else {
+        let Err(error) = wait_for_frame(
+            &receiver,
+            Instant::now() + Duration::from_secs(3),
+            &mut None,
+        ) else {
             panic!("expected the callback to disconnect");
         };
         assert!(error.to_string().contains("callback disconnected"));
         assert!(error.to_string().ends_with("latest failure"));
+    }
+
+    #[test]
+    fn screenshot_timeout_preserves_read_error_across_resize() {
+        let (sender, receiver) = channel();
+        sender.send(Err(XCapError::new("failed frame"))).unwrap();
+        sender
+            .send(Ok(FrameRead::Resize(SizeInt32 {
+                Width: 640,
+                Height: 480,
+            })))
+            .unwrap();
+
+        let mut last_read_error = None;
+        let result = wait_for_frame(
+            &receiver,
+            Instant::now() + Duration::from_secs(3),
+            &mut last_read_error,
+        );
+        assert!(matches!(result, Ok(FrameRead::Resize(_))));
+
+        let (_sender, receiver) = channel();
+        let Err(error) = wait_for_frame(&receiver, Instant::now(), &mut last_read_error) else {
+            panic!("expected the rebuilt frame pool to time out");
+        };
+        assert!(error.to_string().contains("within 3 seconds"));
+        assert!(error.to_string().ends_with("failed frame"));
     }
 }
