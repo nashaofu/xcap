@@ -203,11 +203,23 @@ fn publish(
     staged: &std::path::Path,
     output: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use std::{fs, io};
     use widestring::U16CString;
     use windows::{Win32::Storage::FileSystem::MoveFileW, core::PCWSTR};
 
-    let staged = U16CString::from_os_str(staged)?;
-    let output = U16CString::from_os_str(output)?;
+    let output_name = output
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output must name a file"))?;
+    let output_dir = output.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output must have a parent directory",
+        )
+    })?;
+    // On Windows, canonicalize returns extended-length paths. Resolve the
+    // destination directory because the final file may not exist yet.
+    let staged = U16CString::from_os_str(fs::canonicalize(staged)?)?;
+    let output = U16CString::from_os_str(fs::canonicalize(output_dir)?.join(output_name))?;
     // SAFETY: Both pointers refer to NUL-terminated strings alive through the call.
     // The staging directory is beside the output, so MoveFileW renames within
     // the same volume and fails if the destination already exists.
