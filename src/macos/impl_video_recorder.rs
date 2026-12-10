@@ -386,7 +386,7 @@ impl StreamOutputVars {
                     else {
                         return;
                     };
-                    Frame::new_hdr(width_u32, height_u32, hdr_image, timestamp)
+                    Frame::new_hdr(hdr_image, timestamp)
                 }
                 _ => {
                     if self

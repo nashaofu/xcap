@@ -451,13 +451,11 @@ impl DeliveryGate {
             }
             return;
         }
-        if state.frames.len() == self.shared.capacity {
-            if let Some(old) = state.frames.pop_front() {
-                if let Some(pool) = &self.shared.pool {
+        if state.frames.len() == self.shared.capacity
+            && let Some(old) = state.frames.pop_front()
+                && let Some(pool) = &self.shared.pool {
                     pool.recycle(old.raw);
                 }
-            }
-        }
         state.frames.push_back(frame);
         self.shared.changed.notify_all();
     }
@@ -508,10 +506,11 @@ impl Frame {
         }
     }
 
-    pub fn new_hdr(width: u32, height: u32, hdr: HdrImage, timestamp: Duration) -> Self {
+    /// Construct an HDR frame using the image's dimensions.
+    pub fn new_hdr(hdr: HdrImage, timestamp: Duration) -> Self {
         Self {
-            width,
-            height,
+            width: hdr.width(),
+            height: hdr.height(),
             raw: Vec::new(),
             hdr: Some(hdr),
             timestamp,

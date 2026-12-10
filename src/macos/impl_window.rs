@@ -390,11 +390,7 @@ impl ImplWindow {
             .and_then(|pid| pid.downcast::<NSNumber>().ok())
             .map(|pid| pid.intValue() as u32);
 
-        if active_app_pid == self.pid().ok() {
-            return Ok(true);
-        }
-
-        Ok(false)
+        Ok(active_app_pid == self.pid().ok())
     }
 
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {

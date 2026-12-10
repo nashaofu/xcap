@@ -301,7 +301,7 @@ fn run_hdr(
             continue;
         };
         let captured_at = acquired_at.saturating_duration_since(created);
-        let frame = Frame::new_hdr(image.width(), image.height(), image, captured_at);
+        let frame = Frame::new_hdr(image, captured_at);
         gate.deliver(generation, frame);
         last_frame_generation = Some(generation);
     }

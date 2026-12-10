@@ -41,7 +41,7 @@ impl HdrCapture {
         let rgba = hdr.to_sdr();
         let bgra = rgba
             .as_raw()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
             .collect();
         let has_highlights = hdr.has_highlights();
