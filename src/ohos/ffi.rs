@@ -384,11 +384,8 @@ pub struct OH_AVScreenCaptureConfig {
 // -- Callback function pointer types --
 
 /// Called when the capture session state changes.
-pub type OH_AVScreenCapture_OnStateChange = unsafe extern "C" fn(
-    capture: *mut OH_AVScreenCapture,
-    state_code: OH_AVScreenCaptureStateCode,
-    user_data: *mut c_void,
-);
+pub type OH_AVScreenCapture_OnStateChange =
+    unsafe extern "C" fn(capture: *mut OH_AVScreenCapture, state_code: i32, user_data: *mut c_void);
 
 /// Called when an error occurs in the capture session.
 pub type OH_AVScreenCapture_OnError =
@@ -398,7 +395,7 @@ pub type OH_AVScreenCapture_OnError =
 pub type OH_AVScreenCapture_OnBufferAvailable = unsafe extern "C" fn(
     capture: *mut OH_AVScreenCapture,
     buffer: *mut OH_AVBuffer,
-    buffer_type: OH_AVScreenCaptureBufferType,
+    buffer_type: i32,
     timestamp: i64,
     user_data: *mut c_void,
 );
@@ -411,7 +408,7 @@ unsafe extern "C" {
     /// `OH_NativeDisplayManager_DestroyAllDisplays`.
     pub fn OH_NativeDisplayManager_CreateAllDisplays(
         all_displays: *mut *mut NativeDisplayManager_DisplaysInfo,
-    ) -> NativeDisplayManager_ErrorCode;
+    ) -> i32;
 
     /// Free display info obtained via `OH_NativeDisplayManager_CreateAllDisplays`.
     pub fn OH_NativeDisplayManager_DestroyAllDisplays(
@@ -422,20 +419,13 @@ unsafe extern "C" {
     /// `OH_NativeDisplayManager_DestroyDisplay`.
     pub fn OH_NativeDisplayManager_CreatePrimaryDisplay(
         display_info: *mut *mut NativeDisplayManager_DisplayInfo,
-    ) -> NativeDisplayManager_ErrorCode;
+    ) -> i32;
 
     /// Free display info obtained via `OH_NativeDisplayManager_CreatePrimaryDisplay`
     /// or `OH_NativeDisplayManager_CreateDisplayById`.
     pub fn OH_NativeDisplayManager_DestroyDisplay(
         display_info: *mut NativeDisplayManager_DisplayInfo,
     );
-
-    /// Obtain the on-screen position (top-left corner) of a display.
-    pub fn OH_NativeDisplayManager_GetDisplayPosition(
-        display_id: u64,
-        x: *mut i32,
-        y: *mut i32,
-    ) -> NativeDisplayManager_ErrorCode;
 
     /// Capture a single-frame screenshot of the specified display as a PixelMap.
     ///
@@ -457,43 +447,37 @@ unsafe extern "C" {
     pub fn OH_AVScreenCapture_Init(
         capture: *mut OH_AVScreenCapture,
         config: OH_AVScreenCaptureConfig,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    ) -> i32;
 
     /// Start capturing raw streams.
-    pub fn OH_AVScreenCapture_StartScreenCapture(
-        capture: *mut OH_AVScreenCapture,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    pub fn OH_AVScreenCapture_StartScreenCapture(capture: *mut OH_AVScreenCapture) -> i32;
 
     /// Stop capturing raw streams.
-    pub fn OH_AVScreenCapture_StopScreenCapture(
-        capture: *mut OH_AVScreenCapture,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    pub fn OH_AVScreenCapture_StopScreenCapture(capture: *mut OH_AVScreenCapture) -> i32;
 
     /// Destroy an `OH_AVScreenCapture` instance and free its resources.
-    pub fn OH_AVScreenCapture_Release(
-        capture: *mut OH_AVScreenCapture,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    pub fn OH_AVScreenCapture_Release(capture: *mut OH_AVScreenCapture) -> i32;
 
     /// Register a state-change callback.  Must be called before `StartScreenCapture`.
     pub fn OH_AVScreenCapture_SetStateCallback(
         capture: *mut OH_AVScreenCapture,
         callback: OH_AVScreenCapture_OnStateChange,
         user_data: *mut c_void,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    ) -> i32;
 
     /// Register a data callback.  Must be called before `StartScreenCapture`.
     pub fn OH_AVScreenCapture_SetDataCallback(
         capture: *mut OH_AVScreenCapture,
         callback: OH_AVScreenCapture_OnBufferAvailable,
         user_data: *mut c_void,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    ) -> i32;
 
     /// Register an error callback.  Must be called before `StartScreenCapture`.
     pub fn OH_AVScreenCapture_SetErrorCallback(
         capture: *mut OH_AVScreenCapture,
         callback: OH_AVScreenCapture_OnError,
         user_data: *mut c_void,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    ) -> i32;
 
     /// Polling API (API level 10+): acquire the next available video buffer.
     ///
@@ -507,9 +491,7 @@ unsafe extern "C" {
     ) -> *mut OH_NativeBuffer;
 
     /// Release the buffer previously acquired by `OH_AVScreenCapture_AcquireVideoBuffer`.
-    pub fn OH_AVScreenCapture_ReleaseVideoBuffer(
-        capture: *mut OH_AVScreenCapture,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    pub fn OH_AVScreenCapture_ReleaseVideoBuffer(capture: *mut OH_AVScreenCapture) -> i32;
 }
 
 /// Screen region returned by `OH_AVScreenCapture_AcquireVideoBuffer`.
@@ -521,6 +503,9 @@ pub struct OH_Rect {
     pub width: i32,
     pub height: i32,
 }
+
+pub const NATIVEBUFFER_PIXEL_FMT_RGBA_8888: i32 = 12;
+pub const NATIVEBUFFER_PIXEL_FMT_BGRA_8888: i32 = 20;
 
 /// `OH_NativeBuffer` layout / pixel-format description.
 #[repr(C)]
@@ -534,7 +519,7 @@ pub struct OH_NativeBuffer_Config {
     pub format: i32,
     /// Buffer usage flags (`int32_t` per NDK `oh_native_buffer.h`).
     pub usage: i32,
-    /// Row stride in pixels (may be > `width` due to hardware alignment).
+    /// Row stride in bytes, including hardware alignment.
     pub stride: i32,
 }
 
@@ -550,12 +535,6 @@ unsafe extern "C" {
     pub fn OH_PixelmapImageInfo_GetHeight(
         info: *mut OH_Pixelmap_ImageInfo,
         height: *mut u32,
-    ) -> i32;
-
-    /// Get the row stride in bytes (may be greater than `width × bytes_per_pixel` due to alignment).
-    pub fn OH_PixelmapImageInfo_GetRowStride(
-        info: *mut OH_Pixelmap_ImageInfo,
-        row_stride: *mut u32,
     ) -> i32;
 
     /// Get the pixel format code (e.g. `PIXEL_FORMAT_RGBA_8888 = 3`, `PIXEL_FORMAT_BGRA_8888 = 4`).
@@ -575,7 +554,7 @@ unsafe extern "C" {
 
     /// Read all pixel data from `pixelmap` into `destination`.
     ///
-    /// `*buffer_size` in: capacity (must be ≥ rowStride × height); out: bytes written.
+    /// `*buffer_size` is the destination capacity. RGBA and BGRA rows are packed.
     /// Data is in the pixelmap's native format (check `GetPixelFormat`).
     pub fn OH_PixelmapNative_ReadPixels(
         pixelmap: *mut OH_PixelmapNative,

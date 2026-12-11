@@ -81,7 +81,7 @@ pub(super) fn get_os_major_version() -> u8 {
 
 pub(super) fn bgra_to_rgba(mut buffer: Vec<u8>) -> Vec<u8> {
     let is_old_version = get_os_major_version() < 8;
-    for src in buffer.chunks_exact_mut(4) {
+    for src in buffer.as_chunks_mut::<4>().0 {
         src.swap(0, 2);
         // fix https://github.com/nashaofu/xcap/issues/92#issuecomment-1910014951
         if src[3] == 0 && is_old_version {

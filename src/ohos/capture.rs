@@ -14,14 +14,34 @@ fn ensure_image_info_query(result: i32, query_name: &str) -> XCapResult<()> {
     Err(XCapError::new(format!("{query_name} failed: {result}",)))
 }
 
+const CAPTURE_RETRY_COUNT: usize = 3;
+const CAPTURE_RETRY_DELAY_MS: u64 = 30;
+
 /// Capture one RGBA frame from `display_id`.
 ///
 /// `width` and `height` are kept for API compatibility with other platforms.
 pub fn capture_screen(display_id: u64, _width: u32, _height: u32) -> XCapResult<RgbaImage> {
     let mut pixelmap: *mut ffi::OH_PixelmapNative = std::ptr::null_mut();
-    let rc = unsafe {
-        ffi::OH_NativeDisplayManager_CaptureScreenPixelmap(display_id as u32, &mut pixelmap)
-    };
+    let mut rc = 0;
+
+    for attempt in 0..CAPTURE_RETRY_COUNT {
+        pixelmap = std::ptr::null_mut();
+        rc = unsafe {
+            ffi::OH_NativeDisplayManager_CaptureScreenPixelmap(display_id as u32, &mut pixelmap)
+        };
+
+        if rc == 0 && !pixelmap.is_null() {
+            break;
+        }
+
+        if rc != ffi::NativeDisplayManager_ErrorCode::SystemAbnormal as i32
+            || attempt + 1 == CAPTURE_RETRY_COUNT
+        {
+            break;
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(CAPTURE_RETRY_DELAY_MS));
+    }
 
     if rc != 0 {
         return Err(XCapError::new(format!(
@@ -72,7 +92,7 @@ pub fn capture_screen(display_id: u64, _width: u32, _height: u32) -> XCapResult<
         )));
     }
 
-    let (mut width, mut height, mut row_stride, mut pixel_format) = (0u32, 0u32, 0u32, 0i32);
+    let (mut width, mut height, mut pixel_format) = (0u32, 0u32, 0i32);
     unsafe {
         ensure_image_info_query(
             ffi::OH_PixelmapImageInfo_GetWidth(info_ptr, &mut width),
@@ -83,36 +103,43 @@ pub fn capture_screen(display_id: u64, _width: u32, _height: u32) -> XCapResult<
             "OH_PixelmapImageInfo_GetHeight",
         )?;
         ensure_image_info_query(
-            ffi::OH_PixelmapImageInfo_GetRowStride(info_ptr, &mut row_stride),
-            "OH_PixelmapImageInfo_GetRowStride",
-        )?;
-        ensure_image_info_query(
             ffi::OH_PixelmapImageInfo_GetPixelFormat(info_ptr, &mut pixel_format),
             "OH_PixelmapImageInfo_GetPixelFormat",
         )?;
     }
 
-    if width == 0 || height == 0 || row_stride == 0 {
+    if width == 0 || height == 0 {
         return Err(XCapError::new(format!(
-            "invalid pixelmap info: {}x{} stride={}",
-            width, height, row_stride
+            "invalid pixelmap dimensions: {width}x{height}"
         )));
     }
 
-    let stride = row_stride as usize;
-    let bytes_per_row = width as usize * 4;
-    if stride < bytes_per_row {
-        return Err(XCapError::new(format!(
-            "invalid row stride: {} < {}",
-            stride, bytes_per_row
-        )));
-    }
+    let is_bgra = match pixel_format {
+        ffi::PIXEL_FORMAT_RGBA_8888 => false,
+        ffi::PIXEL_FORMAT_BGRA_8888 => true,
+        other => {
+            return Err(XCapError::new(format!(
+                "unsupported pixelmap pixel format: {}",
+                other
+            )));
+        }
+    };
 
-    let total_bytes = stride * height as usize;
-    let mut buf = vec![0u8; total_bytes];
-    let mut buf_size = total_bytes;
+    // ReadPixels writes packed rows, independent of the PixelMap storage stride.
+    let packed_bytes = (width as usize)
+        .checked_mul(4)
+        .and_then(|row| row.checked_mul(height as usize))
+        .ok_or_else(|| XCapError::new("pixelmap byte size overflows usize"))?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(packed_bytes)
+        .map_err(|err| XCapError::new(format!("cannot allocate pixelmap buffer: {err}")))?;
+    pixels.resize(packed_bytes, 0);
+    let mut buf_size = pixels.len();
+    // SAFETY: The PixelMap guard keeps the source alive and pixels contains
+    // buf_size writable bytes for the duration of the call.
     let read_rc =
-        unsafe { ffi::OH_PixelmapNative_ReadPixels(pixelmap, buf.as_mut_ptr(), &mut buf_size) };
+        unsafe { ffi::OH_PixelmapNative_ReadPixels(pixelmap, pixels.as_mut_ptr(), &mut buf_size) };
     if read_rc != ffi::IMAGE_SUCCESS {
         return Err(XCapError::new(format!(
             "OH_PixelmapNative_ReadPixels failed: {}",
@@ -120,20 +147,14 @@ pub fn capture_screen(display_id: u64, _width: u32, _height: u32) -> XCapResult<
         )));
     }
 
-    let is_bgra = pixel_format == ffi::PIXEL_FORMAT_BGRA_8888;
-    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-    for row in 0..height as usize {
-        let src_start = row * stride;
-        let src_row = &buf[src_start..src_start + bytes_per_row];
-        if is_bgra {
-            for chunk in src_row.chunks_exact(4) {
-                pixels.push(chunk[2]);
-                pixels.push(chunk[1]);
-                pixels.push(chunk[0]);
-                pixels.push(chunk[3]);
-            }
-        } else {
-            pixels.extend_from_slice(src_row);
+    if buf_size != packed_bytes {
+        return Err(XCapError::new(format!(
+            "unexpected pixelmap byte count: {buf_size}, expected {packed_bytes}"
+        )));
+    }
+    if is_bgra {
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
         }
     }
 
