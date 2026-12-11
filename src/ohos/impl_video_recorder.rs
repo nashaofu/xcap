@@ -272,25 +272,77 @@ unsafe extern "C" fn on_buffer_recorder(
     }
 
     let capacity = unsafe { ffi::OH_AVBuffer_GetCapacity(buffer) };
-    if capacity <= 0 {
+    let Ok(capacity) = usize::try_from(capacity) else {
         return;
-    }
-
-    let expected_len = (shared.width as usize)
-        .saturating_mul(shared.height as usize)
-        .saturating_mul(4);
-    let copy_len = if expected_len > 0 && (capacity as usize) >= expected_len {
-        expected_len
-    } else {
-        capacity as usize
     };
 
-    // SAFETY: `addr` points to `capacity` valid, CPU-accessible bytes for the
-    // duration of this callback invocation.
-    let data = unsafe { std::slice::from_raw_parts(addr, copy_len) }.to_vec();
-    let frame = Frame::new(shared.width, shared.height, data);
+    // SAFETY: The callback owns access to buffer until it returns. GetConfig
+    // writes to a valid local struct, and the acquired reference is released.
+    let config = unsafe {
+        let native = ffi::OH_AVBuffer_GetNativeBuffer(buffer);
+        if native.is_null() {
+            return;
+        }
+        let mut config = ffi::OH_NativeBuffer_Config::default();
+        ffi::OH_NativeBuffer_GetConfig(native, &mut config);
+        ffi::OH_NativeBuffer_Unreference(native);
+        config
+    };
+    let (Ok(width), Ok(height), Ok(stride)) = (
+        u32::try_from(config.width),
+        u32::try_from(config.height),
+        usize::try_from(config.stride),
+    ) else {
+        return;
+    };
+    let is_bgra = match config.format {
+        ffi::NATIVEBUFFER_PIXEL_FMT_RGBA_8888 => false,
+        ffi::NATIVEBUFFER_PIXEL_FMT_BGRA_8888 => true,
+        _ => return,
+    };
+    let Some(row_bytes) = rgba_row_bytes(width, height, stride, capacity) else {
+        return;
+    };
+
+    let mut data = Vec::with_capacity(row_bytes * height as usize);
+    for row in 0..height as usize {
+        // SAFETY: The callback keeps addr readable. The checked stride and
+        // capacity bound every visible row and exclude alignment padding.
+        let pixels = unsafe { std::slice::from_raw_parts(addr.add(row * stride), row_bytes) };
+        data.extend_from_slice(pixels);
+    }
+    if is_bgra {
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+    let frame = Frame::new(width, height, data);
 
     if let Err(e) = shared.tx.try_send(frame) {
         log::warn!("xcap: OHOS frame dropped: {}", e);
+    }
+}
+
+fn rgba_row_bytes(width: u32, height: u32, stride: usize, capacity: usize) -> Option<usize> {
+    let row_bytes = (width as usize).checked_mul(4)?;
+    if row_bytes == 0 || stride < row_bytes {
+        return None;
+    }
+    let last_row = (height as usize).checked_sub(1)?;
+    let used_bytes = last_row.checked_mul(stride)?.checked_add(row_bytes)?;
+    (used_bytes <= capacity).then_some(row_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rgba_row_bytes;
+
+    #[test]
+    fn validates_padded_rows_and_truncated_frames() {
+        assert_eq!(rgba_row_bytes(2, 3, 16, 40), Some(8));
+        assert_eq!(rgba_row_bytes(2, 3, 16, 39), None);
+        assert_eq!(rgba_row_bytes(2, 3, 7, 24), None);
+        assert_eq!(rgba_row_bytes(2, 0, 16, 40), None);
+        assert_eq!(rgba_row_bytes(2, 3, usize::MAX, usize::MAX), None);
     }
 }

@@ -515,6 +515,9 @@ pub struct OH_Rect {
     pub height: i32,
 }
 
+pub const NATIVEBUFFER_PIXEL_FMT_RGBA_8888: i32 = 12;
+pub const NATIVEBUFFER_PIXEL_FMT_BGRA_8888: i32 = 20;
+
 /// `OH_NativeBuffer` layout / pixel-format description.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -527,7 +530,7 @@ pub struct OH_NativeBuffer_Config {
     pub format: i32,
     /// Buffer usage flags (`int32_t` per NDK `oh_native_buffer.h`).
     pub usage: i32,
-    /// Row stride in pixels (may be > `width` due to hardware alignment).
+    /// Row stride in bytes, including hardware alignment.
     pub stride: i32,
 }
 
@@ -543,12 +546,6 @@ unsafe extern "C" {
     pub fn OH_PixelmapImageInfo_GetHeight(
         info: *mut OH_Pixelmap_ImageInfo,
         height: *mut u32,
-    ) -> i32;
-
-    /// Get the row stride in bytes (may be greater than `width × bytes_per_pixel` due to alignment).
-    pub fn OH_PixelmapImageInfo_GetRowStride(
-        info: *mut OH_Pixelmap_ImageInfo,
-        row_stride: *mut u32,
     ) -> i32;
 
     /// Get the pixel format code (e.g. `PIXEL_FORMAT_RGBA_8888 = 3`, `PIXEL_FORMAT_BGRA_8888 = 4`).
@@ -568,7 +565,7 @@ unsafe extern "C" {
 
     /// Read all pixel data from `pixelmap` into `destination`.
     ///
-    /// `*buffer_size` in: capacity (must be ≥ rowStride × height); out: bytes written.
+    /// `*buffer_size` is the destination capacity. RGBA and BGRA rows are packed.
     /// Data is in the pixelmap's native format (check `GetPixelFormat`).
     pub fn OH_PixelmapNative_ReadPixels(
         pixelmap: *mut OH_PixelmapNative,

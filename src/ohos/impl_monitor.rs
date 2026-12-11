@@ -195,7 +195,7 @@ impl ImplMonitor {
     pub fn capture_region(&self, x: u32, y: u32, width: u32, height: u32) -> XCapResult<RgbaImage> {
         let mon_w = self.width.max(0) as u32;
         let mon_h = self.height.max(0) as u32;
-        if x.saturating_add(width) > mon_w || y.saturating_add(height) > mon_h {
+        if x > mon_w || y > mon_h || width > mon_w - x || height > mon_h - y {
             return Err(XCapError::InvalidCaptureRegion(format!(
                 "Region ({x}, {y}, {width}, {height}) exceeds monitor bounds ({}x{})",
                 self.width, self.height
@@ -203,6 +203,17 @@ impl ImplMonitor {
         }
 
         let full = self.capture_image()?;
+        if x > full.width()
+            || y > full.height()
+            || width > full.width() - x
+            || height > full.height() - y
+        {
+            return Err(XCapError::InvalidCaptureRegion(format!(
+                "Region ({x}, {y}, {width}, {height}) exceeds captured image bounds ({}x{})",
+                full.width(),
+                full.height()
+            )));
+        }
         Ok(image::imageops::crop_imm(&full, x, y, width, height).to_image())
     }
 
@@ -223,18 +234,16 @@ fn query_display_position(display_id: u64) -> (i32, i32) {
     use core::ffi::{c_char, c_void};
     use std::sync::OnceLock;
 
-    type GetDisplayPositionFn = unsafe extern "C" fn(
-        display_id: u64,
-        x: *mut i32,
-        y: *mut i32,
-    ) -> ffi::NativeDisplayManager_ErrorCode;
+    type GetDisplayPositionFn = unsafe extern "C" fn(u64, *mut i32, *mut i32) -> i32;
 
     unsafe extern "C" {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
-    static GET_POS_FN: OnceLock<Option<usize>> = OnceLock::new();
-    let fn_ptr = *GET_POS_FN.get_or_init(|| {
+    static GET_POS_FN: OnceLock<Option<GetDisplayPositionFn>> = OnceLock::new();
+    let Some(get_pos) = *GET_POS_FN.get_or_init(|| {
+        // SAFETY: OHOS defines a null handle as RTLD_DEFAULT. The linked
+        // display-manager library stays loaded for the lifetime of the process.
         let sym = unsafe {
             dlsym(
                 core::ptr::null_mut(),
@@ -244,19 +253,18 @@ fn query_display_position(display_id: u64) -> (i32, i32) {
         if sym.is_null() {
             None
         } else {
-            Some(sym as usize)
+            // SAFETY: The symbol has the C signature declared above.
+            Some(unsafe { core::mem::transmute::<*mut c_void, GetDisplayPositionFn>(sym) })
         }
-    });
-
-    let Some(ptr) = fn_ptr else {
+    }) else {
         return (0, 0);
     };
 
-    let get_pos: GetDisplayPositionFn = unsafe { core::mem::transmute(ptr) };
     let mut x: i32 = 0;
     let mut y: i32 = 0;
+    // SAFETY: Both outputs point to valid, writable i32 values.
     let position_err = unsafe { get_pos(display_id, &mut x, &mut y) };
-    if position_err != ffi::NativeDisplayManager_ErrorCode::Ok {
+    if position_err != ffi::NativeDisplayManager_ErrorCode::Ok as i32 {
         log::warn!(
             "OH_NativeDisplayManager_GetDisplayPosition failed for display {}: {:?}",
             display_id,
