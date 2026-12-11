@@ -149,8 +149,13 @@ Recorder constructors return an `xcap::FrameReceiver`. Use that type
 in explicit annotations instead of `std::sync::mpsc::Receiver<xcap::Frame>`.
 The receiver supports `recv`, `recv_timeout`, `try_recv`, `iter`, and `try_iter`.
 On macOS and Windows the queue defaults to one frame, replaces its oldest frame
-when full, and clears pending frames on `stop()`. On other platforms
-`FrameReceiver` is an alias for the standard library receiver.
+when full, and clears pending frames on `stop()`. On OHOS the queue holds up
+to ten frames, drops incoming frames when full, and clears pending frames on
+`stop()`. On OHOS, `start()` can return while the system is waiting for
+authorization. If the system cancels or ends the session, the receiver reports
+disconnection. Call `start()` again and begin a new receive loop to reuse the
+same receiver. On other platforms `FrameReceiver` is an alias for the standard
+library receiver.
 
 The recording smoke test works on macOS and Windows. It records a region of the
 primary display as a three-second silent H.264 MP4 and verifies that capture

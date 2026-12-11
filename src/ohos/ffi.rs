@@ -384,11 +384,8 @@ pub struct OH_AVScreenCaptureConfig {
 // -- Callback function pointer types --
 
 /// Called when the capture session state changes.
-pub type OH_AVScreenCapture_OnStateChange = unsafe extern "C" fn(
-    capture: *mut OH_AVScreenCapture,
-    state_code: OH_AVScreenCaptureStateCode,
-    user_data: *mut c_void,
-);
+pub type OH_AVScreenCapture_OnStateChange =
+    unsafe extern "C" fn(capture: *mut OH_AVScreenCapture, state_code: i32, user_data: *mut c_void);
 
 /// Called when an error occurs in the capture session.
 pub type OH_AVScreenCapture_OnError =
@@ -398,7 +395,7 @@ pub type OH_AVScreenCapture_OnError =
 pub type OH_AVScreenCapture_OnBufferAvailable = unsafe extern "C" fn(
     capture: *mut OH_AVScreenCapture,
     buffer: *mut OH_AVBuffer,
-    buffer_type: OH_AVScreenCaptureBufferType,
+    buffer_type: i32,
     timestamp: i64,
     user_data: *mut c_void,
 );
@@ -411,7 +408,7 @@ unsafe extern "C" {
     /// `OH_NativeDisplayManager_DestroyAllDisplays`.
     pub fn OH_NativeDisplayManager_CreateAllDisplays(
         all_displays: *mut *mut NativeDisplayManager_DisplaysInfo,
-    ) -> NativeDisplayManager_ErrorCode;
+    ) -> i32;
 
     /// Free display info obtained via `OH_NativeDisplayManager_CreateAllDisplays`.
     pub fn OH_NativeDisplayManager_DestroyAllDisplays(
@@ -422,7 +419,7 @@ unsafe extern "C" {
     /// `OH_NativeDisplayManager_DestroyDisplay`.
     pub fn OH_NativeDisplayManager_CreatePrimaryDisplay(
         display_info: *mut *mut NativeDisplayManager_DisplayInfo,
-    ) -> NativeDisplayManager_ErrorCode;
+    ) -> i32;
 
     /// Free display info obtained via `OH_NativeDisplayManager_CreatePrimaryDisplay`
     /// or `OH_NativeDisplayManager_CreateDisplayById`.
@@ -450,43 +447,37 @@ unsafe extern "C" {
     pub fn OH_AVScreenCapture_Init(
         capture: *mut OH_AVScreenCapture,
         config: OH_AVScreenCaptureConfig,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    ) -> i32;
 
     /// Start capturing raw streams.
-    pub fn OH_AVScreenCapture_StartScreenCapture(
-        capture: *mut OH_AVScreenCapture,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    pub fn OH_AVScreenCapture_StartScreenCapture(capture: *mut OH_AVScreenCapture) -> i32;
 
     /// Stop capturing raw streams.
-    pub fn OH_AVScreenCapture_StopScreenCapture(
-        capture: *mut OH_AVScreenCapture,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    pub fn OH_AVScreenCapture_StopScreenCapture(capture: *mut OH_AVScreenCapture) -> i32;
 
     /// Destroy an `OH_AVScreenCapture` instance and free its resources.
-    pub fn OH_AVScreenCapture_Release(
-        capture: *mut OH_AVScreenCapture,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    pub fn OH_AVScreenCapture_Release(capture: *mut OH_AVScreenCapture) -> i32;
 
     /// Register a state-change callback.  Must be called before `StartScreenCapture`.
     pub fn OH_AVScreenCapture_SetStateCallback(
         capture: *mut OH_AVScreenCapture,
         callback: OH_AVScreenCapture_OnStateChange,
         user_data: *mut c_void,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    ) -> i32;
 
     /// Register a data callback.  Must be called before `StartScreenCapture`.
     pub fn OH_AVScreenCapture_SetDataCallback(
         capture: *mut OH_AVScreenCapture,
         callback: OH_AVScreenCapture_OnBufferAvailable,
         user_data: *mut c_void,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    ) -> i32;
 
     /// Register an error callback.  Must be called before `StartScreenCapture`.
     pub fn OH_AVScreenCapture_SetErrorCallback(
         capture: *mut OH_AVScreenCapture,
         callback: OH_AVScreenCapture_OnError,
         user_data: *mut c_void,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    ) -> i32;
 
     /// Polling API (API level 10+): acquire the next available video buffer.
     ///
@@ -500,9 +491,7 @@ unsafe extern "C" {
     ) -> *mut OH_NativeBuffer;
 
     /// Release the buffer previously acquired by `OH_AVScreenCapture_AcquireVideoBuffer`.
-    pub fn OH_AVScreenCapture_ReleaseVideoBuffer(
-        capture: *mut OH_AVScreenCapture,
-    ) -> OH_AVSCREEN_CAPTURE_ErrCode;
+    pub fn OH_AVScreenCapture_ReleaseVideoBuffer(capture: *mut OH_AVScreenCapture) -> i32;
 }
 
 /// Screen region returned by `OH_AVScreenCapture_AcquireVideoBuffer`.

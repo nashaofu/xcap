@@ -1,13 +1,12 @@
 //! OHOS monitor/display implementation using `OH_NativeDisplayManager` APIs.
 
 use std::ffi::CStr;
-use std::sync::mpsc::Receiver;
 
 use image::RgbaImage;
 
 use crate::{
+    FrameReceiver,
     error::{XCapError, XCapResult},
-    video_recorder::Frame,
 };
 
 use super::{capture::capture_screen, ffi, impl_video_recorder::ImplVideoRecorder};
@@ -24,16 +23,14 @@ pub(crate) struct ImplMonitor {
     pub density_pixels: f32,
     pub rotation: ffi::NativeDisplayManager_Rotation,
     pub is_primary: bool,
-    pub x: i32,
-    pub y: i32,
+    position: Option<(i32, i32)>,
 }
 
 impl ImplMonitor {
     fn from_raw(
         info: &ffi::NativeDisplayManager_DisplayInfo,
         is_primary: bool,
-        x: i32,
-        y: i32,
+        position: Option<(i32, i32)>,
     ) -> Self {
         // SAFETY: `name` is a NUL-terminated C string written by the NDK.
         let name = unsafe {
@@ -51,8 +48,7 @@ impl ImplMonitor {
             density_pixels: info.densityPixels,
             rotation: info.rotation,
             is_primary,
-            x,
-            y,
+            position,
         }
     }
 
@@ -66,7 +62,7 @@ impl ImplMonitor {
         let mut all_displays: *mut ffi::NativeDisplayManager_DisplaysInfo = core::ptr::null_mut();
         let err = unsafe { ffi::OH_NativeDisplayManager_CreateAllDisplays(&mut all_displays) };
 
-        if err != ffi::NativeDisplayManager_ErrorCode::Ok || all_displays.is_null() {
+        if err != ffi::NativeDisplayManager_ErrorCode::Ok as i32 || all_displays.is_null() {
             return Err(XCapError::new(format!(
                 "OH_NativeDisplayManager_CreateAllDisplays failed: {:?}",
                 err
@@ -98,14 +94,17 @@ impl ImplMonitor {
                     continue;
                 }
 
-                let (x, y) = query_display_position(info.id as u64);
-
                 let is_primary = match primary_id {
                     Some(pid) => info.id == pid,
                     None => len == 1 || info.id == 0,
                 };
 
-                monitors.push(ImplMonitor::from_raw(info, is_primary, x, y));
+                let position = if is_primary {
+                    Some((0, 0))
+                } else {
+                    query_display_position(info.id as u64)
+                };
+                monitors.push(ImplMonitor::from_raw(info, is_primary, position));
             }
         }
 
@@ -116,7 +115,13 @@ impl ImplMonitor {
     pub fn from_point(x: i32, y: i32) -> XCapResult<ImplMonitor> {
         Self::all()?
             .into_iter()
-            .find(|m| x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height)
+            .find(|m| {
+                m.position.is_some_and(|(left, top)| {
+                    let dx = i64::from(x) - i64::from(left);
+                    let dy = i64::from(y) - i64::from(top);
+                    (0..i64::from(m.width)).contains(&dx) && (0..i64::from(m.height)).contains(&dy)
+                })
+            })
             .ok_or_else(|| XCapError::new(format!("No monitor found at ({}, {})", x, y)))
     }
 
@@ -135,11 +140,11 @@ impl ImplMonitor {
     }
 
     pub fn x(&self) -> XCapResult<i32> {
-        Ok(self.x)
+        Ok(self.position.map_or(0, |(x, _)| x))
     }
 
     pub fn y(&self) -> XCapResult<i32> {
-        Ok(self.y)
+        Ok(self.position.map_or(0, |(_, y)| y))
     }
 
     pub fn width(&self) -> XCapResult<u32> {
@@ -217,7 +222,7 @@ impl ImplMonitor {
         Ok(image::imageops::crop_imm(&full, x, y, width, height).to_image())
     }
 
-    pub fn video_recorder(&self) -> XCapResult<(ImplVideoRecorder, Receiver<Frame>)> {
+    pub fn video_recorder(&self) -> XCapResult<(ImplVideoRecorder, FrameReceiver)> {
         ImplVideoRecorder::new(
             self.display_id as u64,
             self.width.max(0) as u32,
@@ -230,7 +235,7 @@ impl ImplMonitor {
 
 /// Dynamically resolve `OH_NativeDisplayManager_GetDisplayPosition` (API 20+)
 /// so binaries remain loadable on API 14–19 devices.
-fn query_display_position(display_id: u64) -> (i32, i32) {
+fn query_display_position(display_id: u64) -> Option<(i32, i32)> {
     use core::ffi::{c_char, c_int, c_void};
     use std::sync::OnceLock;
 
@@ -244,7 +249,7 @@ fn query_display_position(display_id: u64) -> (i32, i32) {
     }
 
     static GET_POS_FN: OnceLock<Option<GetDisplayPositionFn>> = OnceLock::new();
-    let Some(get_pos) = *GET_POS_FN.get_or_init(|| {
+    let get_pos = (*GET_POS_FN.get_or_init(|| {
         // Look up the symbol in the library itself so it also works when the
         // application loads this module and its dependencies with RTLD_LOCAL.
         // SAFETY: The library name is NUL-terminated and RTLD_LAZY is an OHOS flag.
@@ -269,9 +274,7 @@ fn query_display_position(display_id: u64) -> (i32, i32) {
             // SAFETY: The symbol has the C signature declared above.
             Some(unsafe { core::mem::transmute::<*mut c_void, GetDisplayPositionFn>(sym) })
         }
-    }) else {
-        return (0, 0);
-    };
+    }))?;
 
     let mut x: i32 = 0;
     let mut y: i32 = 0;
@@ -283,9 +286,9 @@ fn query_display_position(display_id: u64) -> (i32, i32) {
             display_id,
             position_err
         );
-        return (0, 0);
+        return None;
     }
-    (x, y)
+    Some((x, y))
 }
 
 /// Query the ID of the primary display, or `None` if the call fails.
@@ -296,7 +299,7 @@ unsafe fn query_primary_id() -> Option<u32> {
     let mut primary_info: *mut ffi::NativeDisplayManager_DisplayInfo = core::ptr::null_mut();
     let err = unsafe { ffi::OH_NativeDisplayManager_CreatePrimaryDisplay(&mut primary_info) };
 
-    if err == ffi::NativeDisplayManager_ErrorCode::Ok && !primary_info.is_null() {
+    if err == ffi::NativeDisplayManager_ErrorCode::Ok as i32 && !primary_info.is_null() {
         let id = unsafe { (*primary_info).id };
         unsafe { ffi::OH_NativeDisplayManager_DestroyDisplay(primary_info) };
         Some(id)

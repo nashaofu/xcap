@@ -220,16 +220,23 @@ impl VideoRecorderOptions {
 }
 
 /// Receiver for video frames. A full queue discards its oldest frame.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_env = "ohos")))]
 pub type FrameReceiver = std::sync::mpsc::Receiver<Frame>;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// Bounded video frame receiver. A full queue drops the incoming frame on
+/// OHOS and the oldest queued frame on macOS and Windows.
+///
+/// On OHOS this replaces the former `std::sync::mpsc::Receiver<Frame>` alias.
+/// Use `FrameReceiver` in type annotations and function signatures.
+/// A system cancellation or capture error returns a disconnection error for
+/// that session. Starting a new session makes the same receiver usable again.
+#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 #[derive(Debug)]
 pub struct FrameReceiver {
     shared: Arc<FrameQueue>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 #[derive(Debug)]
 struct FrameQueue {
     state: Mutex<FrameQueueState>,
@@ -239,7 +246,7 @@ struct FrameQueue {
     pool: Option<FrameBufferPool>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 impl FrameQueue {
     fn delivery_wait(
         &self,
@@ -264,7 +271,7 @@ impl FrameQueue {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 #[derive(Debug, Default)]
 struct FrameQueueState {
     frames: std::collections::VecDeque<Frame>,
@@ -272,10 +279,14 @@ struct FrameQueueState {
     running: bool,
     receiver_alive: bool,
     closed: bool,
+    #[cfg(target_env = "ohos")]
+    failed: bool,
+    #[cfg(target_env = "ohos")]
+    failure_count: u64,
     next_delivery_at: Option<std::time::Instant>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 impl FrameReceiver {
     pub fn recv(&self) -> Result<Frame, std::sync::mpsc::RecvError> {
         self.receive(None).map_err(|_| std::sync::mpsc::RecvError)
@@ -312,7 +323,13 @@ impl FrameReceiver {
     ) -> Result<Frame, std::sync::mpsc::RecvTimeoutError> {
         use std::sync::mpsc::RecvTimeoutError;
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_env = "ohos")]
+        let failure_count = state.failure_count;
         loop {
+            #[cfg(target_env = "ohos")]
+            if state.failed || state.failure_count != failure_count {
+                return Err(RecvTimeoutError::Disconnected);
+            }
             let now = std::time::Instant::now();
             let until_frame = if state.frames.is_empty() {
                 None
@@ -350,7 +367,27 @@ impl FrameReceiver {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_env = "ohos")]
+impl IntoIterator for FrameReceiver {
+    type Item = Frame;
+    type IntoIter = std::iter::FromFn<Box<dyn FnMut() -> Option<Frame> + Send>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        std::iter::from_fn(Box::new(move || self.recv().ok()))
+    }
+}
+
+#[cfg(target_env = "ohos")]
+impl<'a> IntoIterator for &'a FrameReceiver {
+    type Item = Frame;
+    type IntoIter = std::iter::FromFn<Box<dyn FnMut() -> Option<Frame> + 'a>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        std::iter::from_fn(Box::new(move || self.recv().ok()))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 impl Drop for FrameReceiver {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,13 +397,13 @@ impl Drop for FrameReceiver {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 #[derive(Debug)]
 pub(crate) struct DeliveryGate {
     shared: Arc<FrameQueue>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 impl DeliveryGate {
     pub fn new(
         capacity: usize,
@@ -397,12 +434,31 @@ impl DeliveryGate {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
         state.running = true;
+        #[cfg(target_env = "ohos")]
+        {
+            state.failed = false;
+        }
         state.next_delivery_at = None;
         self.shared.changed.notify_all();
         state.generation
     }
     pub fn stop(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear(&mut state);
+    }
+
+    #[cfg(target_env = "ohos")]
+    pub fn fail_generation(&self, generation: u64) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation == generation {
+            self.clear(&mut state);
+            state.failed = true;
+            state.failure_count = state.failure_count.wrapping_add(1);
+            self.shared.changed.notify_all();
+        }
+    }
+
+    fn clear(&self, state: &mut FrameQueueState) {
         state.running = false;
         while let Some(frame) = state.frames.pop_front() {
             if let Some(pool) = &self.shared.pool {
@@ -421,10 +477,16 @@ impl DeliveryGate {
         (!state.closed && state.receiver_alive).then_some(state.generation)
     }
 
-    #[cfg(all(target_os = "windows", not(feature = "wgc")))]
+    #[cfg(any(target_env = "ohos", all(target_os = "windows", not(feature = "wgc"))))]
     pub fn is_connected(&self) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         !state.closed && state.receiver_alive
+    }
+
+    #[cfg(target_env = "ohos")]
+    pub fn accepts(&self, generation: u64) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.closed && state.running && state.generation == generation && state.receiver_alive
     }
 
     #[cfg(all(target_os = "windows", feature = "wgc"))]
@@ -451,6 +513,11 @@ impl DeliveryGate {
             }
             return;
         }
+        #[cfg(target_env = "ohos")]
+        if state.frames.len() == self.shared.capacity {
+            return;
+        }
+        #[cfg(not(target_env = "ohos"))]
         if state.frames.len() == self.shared.capacity
             && let Some(old) = state.frames.pop_front()
             && let Some(pool) = &self.shared.pool
@@ -462,7 +529,7 @@ impl DeliveryGate {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 impl Drop for DeliveryGate {
     fn drop(&mut self) {
         self.close();
