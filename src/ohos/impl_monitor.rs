@@ -231,24 +231,37 @@ impl ImplMonitor {
 /// Dynamically resolve `OH_NativeDisplayManager_GetDisplayPosition` (API 20+)
 /// so binaries remain loadable on API 14–19 devices.
 fn query_display_position(display_id: u64) -> (i32, i32) {
-    use core::ffi::{c_char, c_void};
+    use core::ffi::{c_char, c_int, c_void};
     use std::sync::OnceLock;
 
     type GetDisplayPositionFn = unsafe extern "C" fn(u64, *mut i32, *mut i32) -> i32;
+    const RTLD_LAZY: c_int = 1;
 
     unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
     }
 
     static GET_POS_FN: OnceLock<Option<GetDisplayPositionFn>> = OnceLock::new();
     let Some(get_pos) = *GET_POS_FN.get_or_init(|| {
-        // SAFETY: OHOS defines a null handle as RTLD_DEFAULT. The linked
-        // display-manager library stays loaded for the lifetime of the process.
+        // Look up the symbol in the library itself so it also works when the
+        // application loads this module and its dependencies with RTLD_LOCAL.
+        // SAFETY: The library name is NUL-terminated and RTLD_LAZY is an OHOS flag.
+        let library = unsafe { dlopen(c"libnative_display_manager.so".as_ptr(), RTLD_LAZY) };
+        if library.is_null() {
+            return None;
+        }
+        // SAFETY: library is a valid dlopen handle and the name is NUL-terminated.
+        // Closing this extra reference leaves the direct link dependency loaded
+        // for as long as this module can call the cached function.
         let sym = unsafe {
-            dlsym(
-                core::ptr::null_mut(),
+            let sym = dlsym(
+                library,
                 c"OH_NativeDisplayManager_GetDisplayPosition".as_ptr(),
-            )
+            );
+            dlclose(library);
+            sym
         };
         if sym.is_null() {
             None
