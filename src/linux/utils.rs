@@ -99,8 +99,22 @@ pub(super) fn png_to_rgba_image<T>(
 where
     T: AsRef<Path>,
 {
-    let mut dynamic_image = open(filename)?;
-    dynamic_image = dynamic_image.crop(x as u32, y as u32, width as u32, height as u32);
+    let dynamic_image = open(filename)?;
+    let invalid = |_| XCapError::new("Screenshot coordinates are outside the image");
+    let x = u32::try_from(x).map_err(invalid)?;
+    let y = u32::try_from(y).map_err(invalid)?;
+    let width = u32::try_from(width).map_err(invalid)?;
+    let height = u32::try_from(height).map_err(invalid)?;
+    if x.checked_add(width)
+        .is_none_or(|right| right > dynamic_image.width())
+        || y.checked_add(height)
+            .is_none_or(|bottom| bottom > dynamic_image.height())
+    {
+        return Err(XCapError::new(
+            "Screenshot coordinates are outside the image",
+        ));
+    }
+    let dynamic_image = dynamic_image.crop_imm(x, y, width, height);
     Ok(dynamic_image.to_rgba8())
 }
 
@@ -108,7 +122,7 @@ where
 pub(super) fn safe_uri_to_path(uri: &str) -> XCapResult<PathBuf> {
     let url = Url::parse(uri)?;
 
-    if url.scheme() != "file" {
+    if url.scheme() != "file" || url.host_str().is_some_and(|host| host != "localhost") {
         return Err(XCapError::new("Uri scheme is not file"));
     }
 

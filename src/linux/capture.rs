@@ -11,16 +11,23 @@ use super::{
 };
 
 pub fn capture_monitor(impl_monitor: &ImplMonitor) -> XCapResult<RgbaImage> {
-    let monitor_info_buf = get_monitor_info_buf(impl_monitor.output)?;
-
     if wayland_detect() {
         wayland_capture(
-            monitor_info_buf.x() as i32,
-            monitor_info_buf.y() as i32,
-            monitor_info_buf.width() as i32,
-            monitor_info_buf.height() as i32,
+            impl_monitor.x()?,
+            impl_monitor.y()?,
+            i32::try_from(impl_monitor.width()?).map_err(|_| {
+                crate::XCapError::InvalidCaptureRegion(
+                    "Monitor width exceeds supported bounds".into(),
+                )
+            })?,
+            i32::try_from(impl_monitor.height()?).map_err(|_| {
+                crate::XCapError::InvalidCaptureRegion(
+                    "Monitor height exceeds supported bounds".into(),
+                )
+            })?,
         )
     } else {
+        let monitor_info_buf = get_monitor_info_buf(impl_monitor.xorg_output()?)?;
         let screen_buf = get_current_screen_buf()?;
 
         xorg_capture(
@@ -40,11 +47,22 @@ pub fn capture_region(
     width: u32,
     height: u32,
 ) -> XCapResult<RgbaImage> {
-    let monitor_info_buf = get_monitor_info_buf(impl_monitor.output)?;
-
     if wayland_detect() {
-        wayland_capture(x as i32, y as i32, width as i32, height as i32)
+        let global_x = (impl_monitor.x()? as i64 + i64::from(x))
+            .try_into()
+            .map_err(|_| crate::XCapError::InvalidCaptureRegion("X coordinate overflow".into()))?;
+        let global_y = (impl_monitor.y()? as i64 + i64::from(y))
+            .try_into()
+            .map_err(|_| crate::XCapError::InvalidCaptureRegion("Y coordinate overflow".into()))?;
+        let width = i32::try_from(width).map_err(|_| {
+            crate::XCapError::InvalidCaptureRegion("Width exceeds supported bounds".into())
+        })?;
+        let height = i32::try_from(height).map_err(|_| {
+            crate::XCapError::InvalidCaptureRegion("Height exceeds supported bounds".into())
+        })?;
+        wayland_capture(global_x, global_y, width, height)
     } else {
+        let monitor_info_buf = get_monitor_info_buf(impl_monitor.xorg_output()?)?;
         let screen_buf = get_current_screen_buf()?;
 
         xorg_capture(

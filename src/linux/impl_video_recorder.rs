@@ -1,6 +1,4 @@
-use std::sync::mpsc::Receiver;
-
-use crate::{XCapResult, video_recorder::Frame};
+use crate::{FrameReceiver, XCapResult};
 
 use super::{
     impl_monitor::ImplMonitor, utils::wayland_detect, wayland_video_recorder::WaylandVideoRecorder,
@@ -14,7 +12,7 @@ pub enum ImplVideoRecorder {
 }
 
 impl ImplVideoRecorder {
-    pub fn new(monitor: ImplMonitor) -> XCapResult<(Self, Receiver<Frame>)> {
+    pub fn new(monitor: ImplMonitor) -> XCapResult<(Self, FrameReceiver)> {
         if wayland_detect() {
             let (recorder, receiver) = WaylandVideoRecorder::new(monitor)?;
             Ok((ImplVideoRecorder::Wayland(recorder), receiver))

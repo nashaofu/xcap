@@ -71,6 +71,8 @@ impl Region {
 struct Output {
     proxy: WlOutput,
     global_name: u32,
+    name: String,
+    refresh: i32,
     region: Region,
     pixel_width: i32,
     pixel_height: i32,
@@ -286,15 +288,46 @@ impl Session {
     }
 }
 
-pub(super) fn scale_factor() -> XCapResult<f32> {
+#[derive(Debug, Clone)]
+pub(super) struct MonitorInfo {
+    pub id: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub rotation: f32,
+    pub frequency: f32,
+}
+
+pub(super) fn monitors() -> XCapResult<Vec<MonitorInfo>> {
     let session = Session::new()?;
     Ok(session
         .state
         .outputs
         .iter()
-        .filter_map(Output::scale)
-        .reduce(f64::max)
-        .ok_or_else(|| wayland_error("No output scale"))? as f32)
+        .filter_map(|output| {
+            let scale = output.scale()? as f32;
+            let rotation = match output.transform {
+                Transform::_90 | Transform::Flipped90 => 90.0,
+                Transform::_180 | Transform::Flipped180 => 180.0,
+                Transform::_270 | Transform::Flipped270 => 270.0,
+                _ => 0.0,
+            };
+            Some(MonitorInfo {
+                id: output.global_name,
+                name: output.name.clone(),
+                x: output.region.x,
+                y: output.region.y,
+                width: output.region.width as u32,
+                height: output.region.height as u32,
+                scale,
+                rotation,
+                frequency: output.refresh as f32 / 1000.0,
+            })
+        })
+        .collect())
 }
 
 /// Capture a region in the compositor's global logical coordinate space.
@@ -549,6 +582,8 @@ impl Dispatch<WlRegistry, ()> for State {
                 "wl_output" if version >= 2 => state.outputs.push(Output {
                     proxy: registry.bind(name, version.min(4), qh, ()),
                     global_name: name,
+                    name: String::new(),
+                    refresh: 0,
                     region: Region {
                         x: 0,
                         y: 0,
@@ -612,11 +647,13 @@ impl Dispatch<WlOutput, ()> for State {
                 flags: WEnum::Value(flags),
                 width,
                 height,
-                ..
+                refresh,
             } if flags.contains(wl_output::Mode::Current) => {
                 output.pixel_width = width;
                 output.pixel_height = height;
+                output.refresh = refresh;
             }
+            wl_output::Event::Name { name } => output.name = name,
             wl_output::Event::Geometry {
                 transform: WEnum::Value(transform),
                 ..
@@ -645,6 +682,7 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
             return;
         };
         match event {
+            zxdg_output_v1::Event::Name { name } => output.name = name,
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
                 output.region.x = x;
                 output.region.y = y;

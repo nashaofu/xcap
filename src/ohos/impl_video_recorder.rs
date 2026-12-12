@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     FrameReceiver, XCapError, XCapResult,
-    video_recorder::{DeliveryGate, Frame},
+    video_recorder::{DeliveryGate, Frame, QueueOverflow},
 };
 
 use super::ffi;
@@ -234,7 +234,8 @@ impl ImplVideoRecorder {
                 .map_err(|_| XCapError::new("capture height exceeds i32"))?,
         };
         let created = Instant::now();
-        let (gate, receiver) = DeliveryGate::new(10, None, None);
+        let (gate, receiver) =
+            DeliveryGate::with_overflow(10, None, None, QueueOverflow::DropIncoming);
         let session = CaptureSession::new(config, gate.clone(), created)?;
         let recorder = Arc::new(Recorder {
             config,
@@ -445,7 +446,8 @@ mod tests {
         use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
         use std::time::Duration;
 
-        let (gate, receiver) = DeliveryGate::new(1, None, None);
+        let (gate, receiver) =
+            DeliveryGate::with_overflow(1, None, None, QueueOverflow::DropIncoming);
         let generation = gate.start();
         let callbacks = Callbacks {
             gate: gate.clone(),
@@ -488,7 +490,8 @@ mod tests {
 
     #[test]
     fn late_termination_cannot_stop_a_new_session() {
-        let (gate, receiver) = DeliveryGate::new(1, None, None);
+        let (gate, receiver) =
+            DeliveryGate::with_overflow(1, None, None, QueueOverflow::DropIncoming);
         let generation = gate.start();
         let old = Callbacks {
             gate: gate.clone(),
@@ -514,7 +517,8 @@ mod tests {
     fn service_death_retires_a_session_during_stop() {
         use ffi::OH_AVSCREEN_CAPTURE_ErrCode as Code;
 
-        let (gate, receiver) = DeliveryGate::new(1, None, None);
+        let (gate, receiver) =
+            DeliveryGate::with_overflow(1, None, None, QueueOverflow::DropIncoming);
         let callbacks = Callbacks {
             gate,
             status: Mutex::new(CallbackStatus::Stopping),

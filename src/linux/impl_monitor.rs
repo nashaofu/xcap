@@ -1,4 +1,4 @@
-use std::{ffi::CStr, sync::mpsc::Receiver};
+use std::ffi::CStr;
 
 use image::RgbaImage;
 use xcb::{
@@ -11,8 +11,8 @@ use xcb::{
 };
 
 use crate::{
+    FrameReceiver,
     error::{XCapError, XCapResult},
-    video_recorder::Frame,
 };
 
 use super::{
@@ -27,7 +27,8 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub(crate) struct ImplMonitor {
-    pub output: Output,
+    output: Option<Output>,
+    wayland: Option<wayland_screencopy::MonitorInfo>,
 }
 
 // per https://gitlab.freedesktop.org/xorg/app/xrandr/-/blob/master/xrandr.c#L576
@@ -57,7 +58,7 @@ fn get_current_frequency(mode_infos: Vec<ModeInfo>, mode: Mode) -> f32 {
 
 fn get_scale_factor() -> XCapResult<f32> {
     if wayland_detect() {
-        return wayland_screencopy::scale_factor();
+        return Ok(1.0);
     }
 
     let (conn, _) = get_xcb_connection_and_index()?;
@@ -184,10 +185,33 @@ fn is_builtin_edid(edid: &[u8]) -> bool {
 
 impl ImplMonitor {
     fn new(output: Output) -> ImplMonitor {
-        ImplMonitor { output }
+        ImplMonitor {
+            output: Some(output),
+            wayland: None,
+        }
+    }
+
+    pub(super) fn xorg_output(&self) -> XCapResult<Output> {
+        self.output
+            .ok_or_else(|| XCapError::new("Monitor has no XRandR output"))
     }
 
     pub fn all() -> XCapResult<Vec<ImplMonitor>> {
+        if wayland_detect()
+            && let Ok(monitors) = wayland_screencopy::monitors()
+        {
+            return Ok(monitors
+                .into_iter()
+                .map(|info| Self {
+                    output: None,
+                    wayland: Some(info),
+                })
+                .collect());
+        }
+        Self::xorg_monitors()
+    }
+
+    pub(super) fn xorg_monitors() -> XCapResult<Vec<Self>> {
         let (conn, _) = get_xcb_connection_and_index()?;
 
         let screen_buf = get_current_screen_buf()?;
@@ -212,54 +236,57 @@ impl ImplMonitor {
         Ok(impl_monitors)
     }
 
+    pub(super) fn into_session_monitor(self) -> XCapResult<Self> {
+        if !wayland_detect() {
+            return Ok(self);
+        }
+        let Ok(monitors) = wayland_screencopy::monitors() else {
+            return Ok(self);
+        };
+        let name = self.name()?;
+        let info = monitors
+            .into_iter()
+            .find(|info| !name.is_empty() && info.name == name)
+            .ok_or_else(|| {
+                XCapError::new(format!(
+                    "Cannot match XRandR output {name} to a Wayland monitor"
+                ))
+            })?;
+        Ok(Self {
+            output: None,
+            wayland: Some(info),
+        })
+    }
+
     pub fn from_point(x: i32, y: i32) -> XCapResult<ImplMonitor> {
-        let (conn, _) = get_xcb_connection_and_index()?;
-
-        let screen_buf = get_current_screen_buf()?;
-
-        let scale_factor = get_scale_factor().unwrap_or(1.0);
-
-        let get_monitors_cookie = conn.send_request(&GetMonitors {
-            window: screen_buf.root(),
-            get_active: true,
-        });
-
-        let get_monitors_reply = conn.wait_for_reply(get_monitors_cookie)?;
-
-        let monitor_info_iterator = get_monitors_reply.monitors();
-
-        let x = (x as f32 * scale_factor) as i32;
-        let y = (y as f32 * scale_factor) as i32;
-
-        for monitor_info in monitor_info_iterator {
-            let left = monitor_info.x() as i32;
-            let right = monitor_info.x() as i32 + monitor_info.width() as i32;
-            let top = monitor_info.y() as i32;
-            let bottom = monitor_info.y() as i32 + monitor_info.height() as i32;
-
-            if x >= left
-                && x < right
-                && y >= top
-                && y < bottom
-                && let Some(&output) = monitor_info.outputs().first()
+        for monitor in Self::all()? {
+            let left = i64::from(monitor.x()?);
+            let top = i64::from(monitor.y()?);
+            if (left..left + i64::from(monitor.width()?)).contains(&i64::from(x))
+                && (top..top + i64::from(monitor.height()?)).contains(&i64::from(y))
             {
-                return Ok(ImplMonitor::new(output));
+                return Ok(monitor);
             }
         }
-
         Err(XCapError::new("Not found monitor"))
     }
 }
 
 impl ImplMonitor {
     pub fn id(&self) -> XCapResult<u32> {
-        Ok(self.output.resource_id())
+        if let Some(info) = &self.wayland {
+            return Ok(info.id);
+        }
+        Ok(self.xorg_output()?.resource_id())
     }
 
     pub fn name(&self) -> XCapResult<String> {
+        if let Some(info) = &self.wayland {
+            return Ok(info.name.clone());
+        }
         let (conn, _) = get_xcb_connection_and_index()?;
         let get_output_info_cookie = conn.send_request(&GetOutputInfo {
-            output: self.output,
+            output: self.xorg_output()?,
             config_timestamp: CURRENT_TIME,
         });
         let get_output_info_reply = conn.wait_for_reply(get_output_info_cookie)?;
@@ -273,54 +300,86 @@ impl ImplMonitor {
     }
 
     pub fn x(&self) -> XCapResult<i32> {
-        let x = get_monitor_info_buf(self.output)?.x();
+        if let Some(info) = &self.wayland {
+            return Ok(info.x);
+        }
+        let x = get_monitor_info_buf(self.xorg_output()?)?.x();
         let scale_factor = self.scale_factor()?;
 
         Ok(((x as f32) / scale_factor) as i32)
     }
 
     pub fn y(&self) -> XCapResult<i32> {
-        let y = get_monitor_info_buf(self.output)?.y();
+        if let Some(info) = &self.wayland {
+            return Ok(info.y);
+        }
+        let y = get_monitor_info_buf(self.xorg_output()?)?.y();
         let scale_factor = self.scale_factor()?;
 
         Ok(((y as f32) / scale_factor) as i32)
     }
 
     pub fn width(&self) -> XCapResult<u32> {
-        let width = get_monitor_info_buf(self.output)?.width();
+        if let Some(info) = &self.wayland {
+            return Ok(info.width);
+        }
+        let width = get_monitor_info_buf(self.xorg_output()?)?.width();
         let scale_factor = self.scale_factor()?;
 
         Ok(((width as f32) / scale_factor) as u32)
     }
 
     pub fn height(&self) -> XCapResult<u32> {
-        let height = get_monitor_info_buf(self.output)?.height();
+        if let Some(info) = &self.wayland {
+            return Ok(info.height);
+        }
+        let height = get_monitor_info_buf(self.xorg_output()?)?.height();
         let scale_factor = self.scale_factor()?;
 
         Ok(((height as f32) / scale_factor) as u32)
     }
 
     pub fn rotation(&self) -> XCapResult<f32> {
+        if let Some(info) = &self.wayland {
+            return Ok(info.rotation);
+        }
         let mode_infos = get_mode_infos()?;
-        let (rotation, _) = get_rotation_frequency(mode_infos, &self.output).unwrap_or((0.0, 0.0));
+        let (rotation, _) =
+            get_rotation_frequency(mode_infos, &self.xorg_output()?).unwrap_or((0.0, 0.0));
 
         Ok(rotation)
     }
 
     pub fn scale_factor(&self) -> XCapResult<f32> {
+        if let Some(info) = &self.wayland {
+            return Ok(info.scale);
+        }
         let scale_factor = get_scale_factor().unwrap_or(1.0);
 
         Ok(scale_factor)
     }
 
     pub fn frequency(&self) -> XCapResult<f32> {
+        if let Some(info) = &self.wayland {
+            return Ok(info.frequency);
+        }
         let mode_infos = get_mode_infos()?;
-        let (_, frequency) = get_rotation_frequency(mode_infos, &self.output).unwrap_or((0.0, 0.0));
+        let (_, frequency) =
+            get_rotation_frequency(mode_infos, &self.xorg_output()?).unwrap_or((0.0, 0.0));
         Ok(frequency)
     }
 
     pub fn is_primary(&self) -> XCapResult<bool> {
-        let primary = get_monitor_info_buf(self.output)?.primary();
+        if let Some(info) = &self.wayland {
+            let monitors = Self::xorg_monitors().map_err(|_| XCapError::NotSupported)?;
+            for monitor in monitors {
+                if !info.name.is_empty() && monitor.name()? == info.name {
+                    return Ok(get_monitor_info_buf(monitor.xorg_output()?)?.primary());
+                }
+            }
+            return Err(XCapError::NotSupported);
+        }
+        let primary = get_monitor_info_buf(self.xorg_output()?)?.primary();
 
         Ok(primary)
     }
@@ -332,7 +391,10 @@ impl ImplMonitor {
             return Ok(true);
         }
 
-        let edid = get_output_edid(self.output)?;
+        if self.wayland.is_some() {
+            return Ok(false);
+        }
+        let edid = get_output_edid(self.xorg_output()?)?;
 
         Ok(is_builtin_edid(&edid))
     }
@@ -348,10 +410,14 @@ impl ImplMonitor {
         let monitor_width = self.width()?;
         let monitor_height = self.height()?;
 
-        if width > monitor_width
+        if width == 0
+            || height == 0
+            || width > monitor_width
             || height > monitor_height
-            || x + width > monitor_width
-            || y + height > monitor_height
+            || x.checked_add(width)
+                .is_none_or(|right| right > monitor_width)
+            || y.checked_add(height)
+                .is_none_or(|bottom| bottom > monitor_height)
         {
             return Err(XCapError::InvalidCaptureRegion(format!(
                 "Region ({x}, {y}, {width}, {height}) is outside monitor bounds ({monitor_x}, {monitor_y}, {monitor_width}, {monitor_height})"
@@ -360,7 +426,7 @@ impl ImplMonitor {
         capture_region(self, x, y, width, height)
     }
 
-    pub fn video_recorder(&self) -> XCapResult<(ImplVideoRecorder, Receiver<Frame>)> {
+    pub fn video_recorder(&self) -> XCapResult<(ImplVideoRecorder, FrameReceiver)> {
         ImplVideoRecorder::new(self.clone())
     }
 }
