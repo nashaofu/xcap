@@ -1,9 +1,8 @@
 use crate::{
+    FrameReceiver,
     error::{XCapError, XCapResult},
-    video_recorder::Frame,
 };
 use image::RgbaImage;
-use std::sync::mpsc::Receiver;
 
 #[derive(Debug, Clone)]
 pub struct ImplMonitor;
@@ -79,7 +78,7 @@ impl ImplMonitor {
         Err(XCapError::NotSupported)
     }
 
-    pub fn video_recorder(&self) -> XCapResult<(ImplVideoRecorder, Receiver<Frame>)> {
+    pub fn video_recorder(&self) -> XCapResult<(ImplVideoRecorder, FrameReceiver)> {
         Err(XCapError::NotSupported)
     }
 }

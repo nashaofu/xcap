@@ -69,22 +69,24 @@ async fn org_freedesktop_portal_screenshot(
         .map_err(|e| XCapError::new(e.to_string()))?;
 
     let filename = safe_uri_to_path(screenshot_response.uri().as_str())?;
-
-    defer!({
-        let _ = fs::remove_file(&filename);
-    });
-
-    let rgba_image = png_to_rgba_image(&filename, x, y, width, height)?;
-
-    Ok(rgba_image)
+    let image = png_to_rgba_image(&filename, x, y, width, height);
+    if let Err(error) = fs::remove_file(&filename) {
+        log::debug!("failed to remove portal screenshot {filename:?}: {error}");
+    }
+    image
 }
 
 static DBUS_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn wayland_capture(x: i32, y: i32, width: i32, height: i32) -> XCapResult<RgbaImage> {
-    let lock = DBUS_LOCK.lock();
+    match wayland_screencopy::capture(x, y, width, height) {
+        Ok(image) => return Ok(image),
+        Err(error) => log::debug!("Wayland screencopy failed: {error}"),
+    }
 
-    let res = pollster::block_on(async {
+    let _lock = DBUS_LOCK.lock()?;
+
+    pollster::block_on(async {
         let conn = zbus::Connection::session()
             .await
             .map_err(|e| XCapError::new(e.to_string()))?;
@@ -96,14 +98,6 @@ pub fn wayland_capture(x: i32, y: i32, width: i32, height: i32) -> XCapResult<Rg
             }
         }
     })
-    .or_else(|e| {
-        log::debug!("org_freedesktop_portal_screenshot failed {e}");
-        wayland_screencopy::capture(x, y, width, height)
-    });
-
-    drop(lock);
-
-    res
 }
 #[test]
 fn screnshot_multithreaded() {

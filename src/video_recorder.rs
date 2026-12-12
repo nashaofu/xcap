@@ -172,7 +172,7 @@ impl VideoRecorderOptions {
         self
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[allow(dead_code)]
     pub(crate) fn frame_rate_cap(&self) -> u32 {
         self.fps.clamp(1, MAX_FPS)
     }
@@ -219,34 +219,23 @@ impl VideoRecorderOptions {
     }
 }
 
-/// Receiver for video frames. A full queue discards its oldest frame.
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_env = "ohos")))]
-pub type FrameReceiver = std::sync::mpsc::Receiver<Frame>;
-
-/// Bounded video frame receiver. A full queue drops the incoming frame on
-/// OHOS and the oldest queued frame on macOS and Windows.
-///
-/// On OHOS this replaces the former `std::sync::mpsc::Receiver<Frame>` alias.
-/// Use `FrameReceiver` in type annotations and function signatures.
-/// A system cancellation or capture error returns a disconnection error for
-/// that session. Starting a new session makes the same receiver usable again.
-#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
+/// Bounded receiver for video frames. Capacity and full-queue behavior are
+/// configured by the recorder. Use this type in annotations and signatures.
 #[derive(Debug)]
 pub struct FrameReceiver {
     shared: Arc<FrameQueue>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 #[derive(Debug)]
 struct FrameQueue {
     state: Mutex<FrameQueueState>,
     changed: Condvar,
     capacity: usize,
+    overflow: QueueOverflow,
     interval: Duration,
     pool: Option<FrameBufferPool>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 impl FrameQueue {
     fn delivery_wait(
         &self,
@@ -271,7 +260,6 @@ impl FrameQueue {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 #[derive(Debug, Default)]
 struct FrameQueueState {
     frames: std::collections::VecDeque<Frame>,
@@ -279,14 +267,11 @@ struct FrameQueueState {
     running: bool,
     receiver_alive: bool,
     closed: bool,
-    #[cfg(target_env = "ohos")]
     failed: bool,
-    #[cfg(target_env = "ohos")]
     failure_count: u64,
     next_delivery_at: Option<std::time::Instant>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 impl FrameReceiver {
     pub fn recv(&self) -> Result<Frame, std::sync::mpsc::RecvError> {
         self.receive(None).map_err(|_| std::sync::mpsc::RecvError)
@@ -323,10 +308,8 @@ impl FrameReceiver {
     ) -> Result<Frame, std::sync::mpsc::RecvTimeoutError> {
         use std::sync::mpsc::RecvTimeoutError;
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(target_env = "ohos")]
         let failure_count = state.failure_count;
         loop {
-            #[cfg(target_env = "ohos")]
             if state.failed || state.failure_count != failure_count {
                 return Err(RecvTimeoutError::Disconnected);
             }
@@ -367,7 +350,6 @@ impl FrameReceiver {
     }
 }
 
-#[cfg(target_env = "ohos")]
 impl IntoIterator for FrameReceiver {
     type Item = Frame;
     type IntoIter = std::iter::FromFn<Box<dyn FnMut() -> Option<Frame> + Send>>;
@@ -377,7 +359,6 @@ impl IntoIterator for FrameReceiver {
     }
 }
 
-#[cfg(target_env = "ohos")]
 impl<'a> IntoIterator for &'a FrameReceiver {
     type Item = Frame;
     type IntoIter = std::iter::FromFn<Box<dyn FnMut() -> Option<Frame> + 'a>>;
@@ -387,7 +368,6 @@ impl<'a> IntoIterator for &'a FrameReceiver {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 impl Drop for FrameReceiver {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,18 +377,34 @@ impl Drop for FrameReceiver {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 #[derive(Debug)]
 pub(crate) struct DeliveryGate {
     shared: Arc<FrameQueue>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueueOverflow {
+    DropOldest,
+    #[allow(dead_code)]
+    DropIncoming,
+}
+
+// Backends use the lifecycle operations that match their capture model.
+#[allow(dead_code)]
 impl DeliveryGate {
     pub fn new(
         capacity: usize,
         fps_cap: Option<u32>,
         pool: Option<FrameBufferPool>,
+    ) -> (Arc<Self>, FrameReceiver) {
+        Self::with_overflow(capacity, fps_cap, pool, QueueOverflow::DropOldest)
+    }
+
+    pub fn with_overflow(
+        capacity: usize,
+        fps_cap: Option<u32>,
+        pool: Option<FrameBufferPool>,
+        overflow: QueueOverflow,
     ) -> (Arc<Self>, FrameReceiver) {
         let interval = fps_cap.map_or(Duration::ZERO, |fps| {
             Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(fps)))
@@ -420,6 +416,7 @@ impl DeliveryGate {
             }),
             changed: Condvar::new(),
             capacity,
+            overflow,
             interval,
             pool,
         });
@@ -434,10 +431,7 @@ impl DeliveryGate {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
         state.running = true;
-        #[cfg(target_env = "ohos")]
-        {
-            state.failed = false;
-        }
+        state.failed = false;
         state.next_delivery_at = None;
         self.shared.changed.notify_all();
         state.generation
@@ -447,7 +441,6 @@ impl DeliveryGate {
         self.clear(&mut state);
     }
 
-    #[cfg(target_env = "ohos")]
     pub fn fail_generation(&self, generation: u64) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation == generation {
@@ -466,7 +459,6 @@ impl DeliveryGate {
             }
         }
     }
-    #[cfg(all(target_os = "windows", not(feature = "wgc")))]
     pub fn wait_for_generation(&self) -> Option<u64> {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = self
@@ -477,25 +469,27 @@ impl DeliveryGate {
         (!state.closed && state.receiver_alive).then_some(state.generation)
     }
 
-    #[cfg(any(target_env = "ohos", all(target_os = "windows", not(feature = "wgc"))))]
     pub fn is_connected(&self) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         !state.closed && state.receiver_alive
     }
 
-    #[cfg(target_env = "ohos")]
     pub fn accepts(&self, generation: u64) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         !state.closed && state.running && state.generation == generation && state.receiver_alive
     }
 
-    #[cfg(all(target_os = "windows", feature = "wgc"))]
     pub fn is_running(&self) -> bool {
         self.shared
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .running
+    }
+
+    pub fn running_generation(&self) -> Option<u64> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.running && !state.closed && state.receiver_alive).then_some(state.generation)
     }
 
     pub fn close(&self) {
@@ -513,23 +507,21 @@ impl DeliveryGate {
             }
             return;
         }
-        #[cfg(target_env = "ohos")]
         if state.frames.len() == self.shared.capacity {
-            return;
-        }
-        #[cfg(not(target_env = "ohos"))]
-        if state.frames.len() == self.shared.capacity
-            && let Some(old) = state.frames.pop_front()
-            && let Some(pool) = &self.shared.pool
-        {
-            pool.recycle(old.raw);
+            if self.shared.overflow == QueueOverflow::DropIncoming {
+                return;
+            }
+            if let Some(old) = state.frames.pop_front()
+                && let Some(pool) = &self.shared.pool
+            {
+                pool.recycle(old.raw);
+            }
         }
         state.frames.push_back(frame);
         self.shared.changed.notify_all();
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_env = "ohos"))]
 impl Drop for DeliveryGate {
     fn drop(&mut self) {
         self.close();
@@ -587,46 +579,6 @@ impl Frame {
 }
 
 #[allow(dead_code)]
-#[derive(Debug)]
-pub(crate) struct RecorderWaker {
-    parking: Mutex<bool>,
-    condvar: Condvar,
-}
-
-impl RecorderWaker {
-    #[allow(dead_code)]
-    pub fn new() -> Self {
-        Self {
-            parking: Mutex::new(true),
-            condvar: Condvar::new(),
-        }
-    }
-    #[allow(dead_code)]
-    pub fn wake(&self) -> XCapResult<()> {
-        let mut parking = self.parking.lock()?;
-        *parking = false;
-        self.condvar.notify_one();
-
-        Ok(())
-    }
-    #[allow(dead_code)]
-    pub fn sleep(&self) -> XCapResult<()> {
-        let mut parking = self.parking.lock()?;
-        *parking = true;
-
-        Ok(())
-    }
-    #[allow(dead_code)]
-    pub fn wait(&self) -> XCapResult<()> {
-        let mut parking = self.parking.lock()?;
-        while *parking {
-            parking = self.condvar.wait(parking)?;
-        }
-
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct VideoRecorder {
     impl_video_recorder: ImplVideoRecorder,
@@ -666,7 +618,6 @@ mod tests {
         assert_eq!(options.fps(u32::MAX).fps, 360);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn pacing_delivers_near_the_cap_with_a_faster_source() {
         let wake_delay = Duration::from_micros(200);
@@ -735,7 +686,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn pacing_absorbs_wakeup_jitter_without_bursting_after_idle() {
         let (gate, _) = DeliveryGate::new(1, Some(100), None);
@@ -792,7 +742,6 @@ mod tests {
         assert_eq!(reused.as_ptr(), ptr);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn queue_retains_latest_and_clears_on_stop() {
         let (gate, rx) = DeliveryGate::new(1, None, None);
@@ -810,6 +759,25 @@ mod tests {
     }
 
     #[test]
+    fn drop_incoming_preserves_pending_frame_and_receiver_recovers_after_failure() {
+        let (gate, rx) = DeliveryGate::with_overflow(1, None, None, QueueOverflow::DropIncoming);
+        let generation = gate.start();
+        gate.deliver(generation, Frame::new(1, 1, vec![1; 4]));
+        gate.deliver(generation, Frame::new(1, 1, vec![2; 4]));
+        assert_eq!(rx.try_recv().unwrap().raw, vec![1; 4]);
+
+        gate.fail_generation(generation);
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Disconnected
+        );
+        let restarted = gate.start();
+        gate.fail_generation(generation);
+        gate.deliver(restarted, Frame::new(1, 1, vec![3; 4]));
+        assert_eq!(rx.try_recv().unwrap().raw, vec![3; 4]);
+    }
+
+    #[test]
     fn old_buffer_returned_late_does_not_evict_current_size() {
         let pool = FrameBufferPool::new(1);
         let old = Vec::with_capacity(128);
@@ -821,7 +789,6 @@ mod tests {
         assert_eq!(reused.as_ptr(), ptr);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn rate_limit_delays_the_final_frame_without_another_capture() {
         let interval = Duration::from_millis(10);
@@ -839,7 +806,6 @@ mod tests {
         assert!(before_first_receive.elapsed() >= interval);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn explicitly_closing_a_live_producer_disconnects_receiver() {
         let (gate, rx) = DeliveryGate::new(1, None, None);

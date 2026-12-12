@@ -1,12 +1,8 @@
 use std::{
-    fmt,
     io::Cursor,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
-    },
+    sync::{Arc, mpsc},
     thread,
+    time::Duration,
 };
 
 use ashpd::desktop::screencast::{Screencast, SelectSourcesOptions, SourceType};
@@ -27,30 +23,39 @@ use pipewire::{
         pod::{self, Pod, serialize::PodSerializer},
         utils::{Direction, Fraction, Rectangle, SpaTypes},
     },
-    stream::{StreamFlags, StreamRc},
+    stream::{StreamFlags, StreamRc, StreamState},
 };
 
 use super::impl_monitor::ImplMonitor;
-use crate::{XCapError, XCapResult, video_recorder::Frame};
+use crate::{
+    FrameReceiver, XCapError, XCapResult,
+    video_recorder::{DeliveryGate, Frame},
+};
 
-#[derive(Clone)]
-pub struct WaylandVideoRecorder {
-    #[allow(dead_code)]
-    monitor: ImplMonitor,
-    sender: Sender<Frame>,
-    is_running: Arc<AtomicBool>,
-    active_sender: channel::Sender<bool>,
+enum Command {
+    SetActive(bool, mpsc::SyncSender<XCapResult<()>>),
+    Shutdown,
 }
 
-impl fmt::Debug for WaylandVideoRecorder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+struct Recorder {
+    delivery: Arc<DeliveryGate>,
+    control: channel::Sender<Command>,
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.delivery.close();
+        let _ = self.control.send(Command::Shutdown);
+    }
+}
+
+#[derive(Clone)]
+pub struct WaylandVideoRecorder(Arc<Recorder>);
+
+impl std::fmt::Debug for WaylandVideoRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WaylandVideoRecorder")
-            .field("monitor", &self.monitor)
-            .field("sender", &self.sender)
-            .field("is_running", &self.is_running)
-            // Sender is not Debug
-            // .field("control_tx", &self.control_tx)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -59,11 +64,17 @@ struct ListenerUserData {
 }
 
 impl WaylandVideoRecorder {
-    pub fn new(monitor: ImplMonitor) -> XCapResult<(Self, Receiver<Frame>)> {
-        let (sender, receiver) = mpsc::channel();
-        let (active_sender, active_receiver) = channel::channel();
+    pub fn new(monitor: ImplMonitor) -> XCapResult<(Self, FrameReceiver)> {
+        let (delivery, receiver) = DeliveryGate::new(2, None, None);
+        let (control, control_rx) = channel::channel();
+        let (ready, ready_rx) = mpsc::sync_channel(1);
+        let position = (monitor.x()?, monitor.y()?);
+        let dimensions = (
+            i32::try_from(monitor.width()?).map_err(XCapError::new)?,
+            i32::try_from(monitor.height()?).map_err(XCapError::new)?,
+        );
 
-        let stream = pollster::block_on(async {
+        let (session, stream_id, remote) = pollster::block_on(async {
             let proxy = Screencast::new()
                 .await
                 .map_err(|e| XCapError::new(e.to_string()))?;
@@ -76,8 +87,7 @@ impl WaylandVideoRecorder {
             proxy
                 .select_sources(
                     &session,
-                    SelectSourcesOptions::default()
-                        .set_sources(SourceType::MONITOR | SourceType::WINDOW),
+                    SelectSourcesOptions::default().set_sources(SourceType::MONITOR),
                 )
                 .await
                 .map_err(|e| XCapError::new(e.to_string()))?;
@@ -92,233 +102,293 @@ impl WaylandVideoRecorder {
             let stream = response
                 .streams()
                 .first()
-                .ok_or_else(|| XCapError::new("no stream found / selected"))?
-                .to_owned();
-
-            Ok::<ashpd::desktop::screencast::Stream, XCapError>(stream)
+                .ok_or_else(|| XCapError::new("no stream found / selected"))?;
+            let selected_position = stream.position();
+            let selected_size = stream.size();
+            let source_error = if selected_position.is_some_and(|value| value != position)
+                || selected_size.is_some_and(|value| value != dimensions)
+            {
+                Some("Portal selected a different monitor")
+            } else if selected_position.is_none() || selected_size.is_none() {
+                Some(
+                    "Cannot verify the selected monitor: Portal did not report both its position and size",
+                )
+            } else {
+                None
+            };
+            if let Some(error) = source_error {
+                let _ = session.close().await;
+                return Err(XCapError::new(error));
+            }
+            let remote = proxy
+                .open_pipe_wire_remote(&session, Default::default())
+                .await
+                .map_err(XCapError::new)?;
+            Ok::<_, XCapError>((session, stream.pipe_wire_node_id(), remote))
         })?;
 
-        let stream_id = stream.pipe_wire_node_id();
+        let recorder = Self(Arc::new(Recorder {
+            delivery: delivery.clone(),
+            control,
+        }));
+        thread::Builder::new().spawn(move || {
+            let result = (|| -> XCapResult<()> {
+                pipewire::init();
 
-        let recorder = Self {
-            monitor,
-            sender,
-            is_running: Arc::new(AtomicBool::new(false)),
-            active_sender,
-        };
+                let main_loop = MainLoopRc::new(None)?;
+                let context = ContextRc::new(&main_loop, None)?;
+                let core = context.connect_fd_rc(remote, None)?;
 
-        recorder.pipewire_capturer(stream_id, active_receiver)?;
+                let user_data = ListenerUserData {
+                    format: Default::default(),
+                };
 
+                let stream = StreamRc::new(
+                    core.clone(),
+                    "XCap",
+                    properties::properties! {
+                        *MEDIA_TYPE => "Video",
+                        *MEDIA_CATEGORY => "Capture",
+                        *MEDIA_ROLE => "Screen",
+                    },
+                )?;
+
+                let mut startup = Some(ready.clone());
+                let event_loop = main_loop.clone();
+                let frames = delivery.clone();
+                let _listener = stream
+                    .add_local_listener_with_user_data(user_data)
+                    .param_changed(|_, user_data, id, param| {
+                        let Some(param) = param else {
+                            return;
+                        };
+
+                        if id != ParamType::Format.as_raw() {
+                            return;
+                        }
+
+                        let (media_type, media_subtype) = match format_utils::parse_format(param) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                log::error!("Failed to parse format: {err:?}");
+                                return;
+                            }
+                        };
+
+                        if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
+                            return;
+                        }
+
+                        if let Err(err) = user_data.format.parse(param) {
+                            log::error!("Failed to parse format: {err:?}");
+                        }
+                    })
+                    .state_changed(move |_, _, old, state| match state {
+                        StreamState::Paused | StreamState::Streaming => {
+                            if let Some(reply) = startup.take() {
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
+                        StreamState::Error(error) => {
+                            if let Some(reply) = startup.take() {
+                                let _ = reply.send(Err(XCapError::new(error)));
+                            }
+                            event_loop.quit();
+                        }
+                        StreamState::Unconnected if old != StreamState::Unconnected => {
+                            event_loop.quit();
+                        }
+                        _ => {}
+                    })
+                    .process(move |stream, user_data| {
+                        let Some(mut buffer) = stream.dequeue_buffer() else {
+                            return;
+                        };
+                        let Some(generation) = frames.running_generation() else {
+                            return;
+                        };
+                        let Some(data) = buffer.datas_mut().first_mut() else {
+                            return;
+                        };
+                        if let Some(frame) = decode_frame(user_data.format, data) {
+                            frames.deliver(generation, frame);
+                        }
+                    })
+                    .register()?;
+
+                let obj = pod::object!(
+                    SpaTypes::ObjectParamFormat,
+                    ParamType::EnumFormat,
+                    pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
+                    pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+                    pod::property!(
+                        FormatProperties::VideoFormat,
+                        Choice,
+                        Enum,
+                        Id,
+                        VideoFormat::RGB,
+                        VideoFormat::RGBA,
+                        VideoFormat::RGBx,
+                        VideoFormat::BGRx,
+                        // VideoFormat::YUY2,
+                        // VideoFormat::I420,
+                    ),
+                    pod::property!(
+                        FormatProperties::VideoSize,
+                        Choice,
+                        Range,
+                        Rectangle,
+                        Rectangle {
+                            width: 128,
+                            height: 128
+                        },
+                        Rectangle {
+                            width: 1,
+                            height: 1
+                        },
+                        Rectangle {
+                            width: 4096,
+                            height: 4096
+                        }
+                    ),
+                    pod::property!(
+                        FormatProperties::VideoFramerate,
+                        Choice,
+                        Range,
+                        Fraction,
+                        Fraction { num: 24, denom: 1 },
+                        Fraction { num: 0, denom: 1 },
+                        Fraction {
+                            num: 1000,
+                            denom: 1
+                        }
+                    ),
+                );
+                let values =
+                    PodSerializer::serialize(Cursor::new(Vec::new()), &pod::Value::Object(obj))
+                        .map_err(XCapError::new)?
+                        .0
+                        .into_inner();
+
+                let mut params =
+                    [Pod::from_bytes(&values).ok_or(XCapError::new("Failed to create Pod"))?];
+
+                stream.connect(
+                    Direction::Input,
+                    Some(stream_id),
+                    StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::INACTIVE,
+                    &mut params,
+                )?;
+
+                let control_loop = main_loop.clone();
+                let gate = delivery.clone();
+                let _attached =
+                    control_rx.attach(main_loop.loop_(), move |command| match command {
+                        Command::Shutdown => control_loop.quit(),
+                        Command::SetActive(active, reply) => {
+                            if !active {
+                                gate.stop();
+                            }
+                            let result = stream
+                                .set_active(active)
+                                .and_then(|()| if active { Ok(()) } else { stream.flush(false) })
+                                .map_err(XCapError::from);
+                            if active && result.is_ok() && gate.running_generation().is_none() {
+                                gate.start();
+                            }
+                            let _ = reply.send(result);
+                        }
+                    });
+                main_loop.run();
+                Ok(())
+            })();
+            delivery.close();
+            if let Err(error) = result {
+                let _ = ready.try_send(Err(error));
+            }
+            drop(ready);
+            if let Err(error) = pollster::block_on(session.close()) {
+                log::debug!("Failed to close screencast session: {error}");
+            }
+        })?;
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|error| XCapError::new(format!("PipeWire stream startup: {error}")))??;
         Ok((recorder, receiver))
     }
 
-    pub fn pipewire_capturer(
-        &self,
-        stream_id: u32,
-        active_receiver: channel::Receiver<bool>,
-    ) -> XCapResult<()> {
-        let sender = self.sender.clone();
-        let is_running = self.is_running.clone();
-
-        thread::spawn(move || {
-            pipewire::init();
-
-            let main_loop = MainLoopRc::new(None)?;
-            let context = ContextRc::new(&main_loop, None)?;
-            let core = context.connect_rc(None)?;
-
-            let user_data = ListenerUserData {
-                format: Default::default(),
-            };
-
-            let stream = StreamRc::new(
-                core.clone(),
-                "XCap",
-                properties::properties! {
-                    *MEDIA_TYPE => "Video",
-                    *MEDIA_CATEGORY => "Capture",
-                    *MEDIA_ROLE => "Screen",
-                },
-            )?;
-
-            let _listener = stream
-                .add_local_listener_with_user_data(user_data)
-                .param_changed(|_, user_data, id, param| {
-                    let Some(param) = param else {
-                        return;
-                    };
-
-                    if id != ParamType::Format.as_raw() {
-                        return;
-                    }
-
-                    let (media_type, media_subtype) = match format_utils::parse_format(param) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            log::error!("Failed to parse format: {err:?}");
-                            return;
-                        }
-                    };
-
-                    if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-                        return;
-                    }
-
-                    if let Err(err) = user_data.format.parse(param) {
-                        log::error!("Failed to parse format: {err:?}");
-                    }
-                })
-                .process(move |stream, user_data| {
-                    let state = is_running.load(Ordering::Relaxed);
-                    match stream.dequeue_buffer() {
-                        None => log::info!("stream.dequeue_buffer() returned None"),
-                        Some(mut buffer) => {
-                            let datas = buffer.datas_mut();
-                            if datas.is_empty() {
-                                return;
-                            }
-                            let size = user_data.format.size();
-                            if let Some(frame_data) = datas[0].data() {
-                                let buffer = match user_data.format.format() {
-                                    VideoFormat::RGB => {
-                                        let mut buf =
-                                            vec![0; (size.width * size.height * 4) as usize];
-                                        for (src, dst) in frame_data
-                                            .as_chunks::<3>()
-                                            .0
-                                            .iter()
-                                            .zip(buf.as_chunks_mut::<4>().0)
-                                        {
-                                            dst[0] = src[0];
-                                            dst[1] = src[1];
-                                            dst[2] = src[2];
-                                            dst[3] = 255;
-                                        }
-
-                                        buf
-                                    }
-                                    VideoFormat::RGBA => frame_data.to_vec(),
-                                    VideoFormat::RGBx => frame_data.to_vec(),
-                                    VideoFormat::BGRx => {
-                                        let mut buf = frame_data.to_vec();
-                                        for src in buf.as_chunks_mut::<4>().0 {
-                                            src.swap(0, 2);
-                                        }
-
-                                        buf
-                                    }
-                                    _ => {
-                                        log::error!(
-                                            "Unsupported format: {:?}",
-                                            user_data.format.format()
-                                        );
-                                        return;
-                                    }
-                                };
-
-                                if state {
-                                    let _ =
-                                        sender.send(Frame::new(size.width, size.height, buffer));
-                                }
-                            }
-                        }
-                    }
-                })
-                .register()?;
-
-            let obj = pod::object!(
-                SpaTypes::ObjectParamFormat,
-                ParamType::EnumFormat,
-                pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
-                pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-                pod::property!(
-                    FormatProperties::VideoFormat,
-                    Choice,
-                    Enum,
-                    Id,
-                    VideoFormat::RGB,
-                    VideoFormat::RGBA,
-                    VideoFormat::RGBx,
-                    VideoFormat::BGRx,
-                    // VideoFormat::YUY2,
-                    // VideoFormat::I420,
-                ),
-                pod::property!(
-                    FormatProperties::VideoSize,
-                    Choice,
-                    Range,
-                    Rectangle,
-                    Rectangle {
-                        width: 128,
-                        height: 128
-                    },
-                    Rectangle {
-                        width: 1,
-                        height: 1
-                    },
-                    Rectangle {
-                        width: 4096,
-                        height: 4096
-                    }
-                ),
-                pod::property!(
-                    FormatProperties::VideoFramerate,
-                    Choice,
-                    Range,
-                    Fraction,
-                    Fraction { num: 24, denom: 1 },
-                    Fraction { num: 0, denom: 1 },
-                    Fraction {
-                        num: 1000,
-                        denom: 1
-                    }
-                ),
-            );
-            let values =
-                PodSerializer::serialize(Cursor::new(Vec::new()), &pod::Value::Object(obj))
-                    .map_err(XCapError::new)?
-                    .0
-                    .into_inner();
-
-            let mut params =
-                [Pod::from_bytes(&values).ok_or(XCapError::new("Failed to create Pod"))?];
-
-            stream.connect(
-                Direction::Input,
-                Some(stream_id),
-                StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
-                &mut params,
-            )?;
-
-            // Used to pause/resume the stream
-            let _attached = active_receiver.attach(main_loop.loop_(), {
-                move |active| {
-                    if let Err(e) = stream.set_active(active) {
-                        log::error!("Failed to set stream active={active}: {e:?}");
-                    }
-                    if !active && let Err(e) = stream.flush(true) {
-                        log::error!("Failed to flush: {e:?}");
-                    }
-                }
-            });
-
-            main_loop.run();
-
-            Result::<(), XCapError>::Ok(())
-        });
-
-        Ok(())
-    }
-
     pub fn start(&self) -> XCapResult<()> {
-        self.is_running.store(true, Ordering::Relaxed);
-        let _ = self.active_sender.send(true);
-        Ok(())
+        if !self.0.delivery.is_connected() {
+            return Err(XCapError::new("Wayland recorder disconnected"));
+        }
+        self.set_active(true)
     }
 
     pub fn stop(&self) -> XCapResult<()> {
-        self.is_running.store(false, Ordering::Relaxed);
-        let _ = self.active_sender.send(false);
-        Ok(())
+        self.set_active(false)
     }
+
+    fn set_active(&self, active: bool) -> XCapResult<()> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.0
+            .control
+            .send(Command::SetActive(active, reply))
+            .map_err(|_| XCapError::new("Wayland recorder disconnected"))?;
+        response
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => XCapError::new(
+                    "Wayland recorder control timed out; the operation may still complete",
+                ),
+                mpsc::RecvTimeoutError::Disconnected => {
+                    XCapError::new("Wayland recorder disconnected")
+                }
+            })?
+    }
+}
+
+fn decode_frame(format: VideoInfoRaw, data: &mut pipewire::spa::buffer::Data) -> Option<Frame> {
+    let size = format.size();
+    let width = size.width as usize;
+    let height = size.height as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixel_size = match format.format() {
+        VideoFormat::RGB => 3,
+        VideoFormat::RGBA | VideoFormat::RGBx | VideoFormat::BGRx => 4,
+        _ => return None,
+    };
+    let row_bytes = width.checked_mul(pixel_size)?;
+    let chunk = data.chunk();
+    let offset = chunk.offset() as usize;
+    let end = offset.checked_add(chunk.size() as usize)?;
+    let stride = chunk.stride();
+    let row_stride = stride.unsigned_abs() as usize;
+    if row_stride < row_bytes {
+        return None;
+    }
+    let bytes = data.data()?.get(offset..end)?;
+    let last_row = (height - 1).checked_mul(row_stride)?;
+    bytes.get(..last_row.checked_add(row_bytes)?)?;
+    let mut rgba = Vec::with_capacity(width.checked_mul(height)?.checked_mul(4)?);
+    for y in 0..height {
+        let row = if stride < 0 { height - 1 - y } else { y };
+        let start = row * row_stride;
+        for pixel in bytes[start..start + row_bytes].chunks_exact(pixel_size) {
+            let (r, b) = if format.format() == VideoFormat::BGRx {
+                (pixel[2], pixel[0])
+            } else {
+                (pixel[0], pixel[2])
+            };
+            let alpha = if format.format() == VideoFormat::RGBA {
+                pixel[3]
+            } else {
+                255
+            };
+            rgba.extend_from_slice(&[r, pixel[1], b, alpha]);
+        }
+    }
+    Some(Frame::new(size.width, size.height, rgba))
 }

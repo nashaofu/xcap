@@ -13,7 +13,7 @@ use crate::error::{XCapError, XCapResult};
 use super::{
     capture::capture_window,
     impl_monitor::ImplMonitor,
-    utils::{get_atom, get_xcb_connection_and_index},
+    utils::{get_atom, get_monitor_info_buf, get_xcb_connection_and_index},
 };
 
 #[derive(Debug, Clone)]
@@ -230,7 +230,7 @@ impl ImplWindow {
     }
 
     pub fn current_monitor(&self) -> XCapResult<ImplMonitor> {
-        let impl_monitors = ImplMonitor::all()?;
+        let impl_monitors = ImplMonitor::xorg_monitors()?;
         let mut find_result = impl_monitors
             .first()
             .ok_or(XCapError::new("Get screen info failed"))?
@@ -238,18 +238,25 @@ impl ImplWindow {
 
         let (x, y, width, height) = get_position_and_size(&self.window)?;
 
+        let (x, y, width, height) = (
+            i64::from(x),
+            i64::from(y),
+            i64::from(width),
+            i64::from(height),
+        );
         let mut max_area = 0;
         // window与哪一个monitor交集最大就属于那个monitor
         for impl_monitor in impl_monitors {
-            let monitor_x = impl_monitor.x()?;
-            let monitor_y = impl_monitor.y()?;
-            let monitor_width = impl_monitor.width()?;
-            let monitor_height = impl_monitor.height()?;
+            let monitor_info = get_monitor_info_buf(impl_monitor.xorg_output()?)?;
+            let monitor_x = i64::from(monitor_info.x());
+            let monitor_y = i64::from(monitor_info.y());
+            let monitor_width = i64::from(monitor_info.width());
+            let monitor_height = i64::from(monitor_info.height());
 
             let left = x.max(monitor_x);
-            let top = y.max(monitor_x);
-            let right = (x + width as i32).min(monitor_x + monitor_width as i32);
-            let bottom = (y + height as i32).min(monitor_y + monitor_height as i32);
+            let top = y.max(monitor_y);
+            let right = (x + width).min(monitor_x + monitor_width);
+            let bottom = (y + height).min(monitor_y + monitor_height);
 
             // 与0比较，如果小于0则表示两个矩形无交集
             let width = (right - left).max(0);
@@ -263,7 +270,7 @@ impl ImplWindow {
             }
         }
 
-        Ok(find_result)
+        find_result.into_session_monitor()
     }
 
     pub fn x(&self) -> XCapResult<i32> {
@@ -310,9 +317,8 @@ impl ImplWindow {
     }
 
     pub fn is_maximized(&self) -> XCapResult<bool> {
-        let (is_minimized, _) = get_window_state(&self.window)?;
-
-        Ok(is_minimized)
+        let (_, is_maximized) = get_window_state(&self.window)?;
+        Ok(is_maximized)
     }
 
     pub fn is_focused(&self) -> XCapResult<bool> {

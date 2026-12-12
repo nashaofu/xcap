@@ -154,8 +154,9 @@ to ten frames, drops incoming frames when full, and clears pending frames on
 `stop()`. On OHOS, `start()` can return while the system is waiting for
 authorization. If the system cancels or ends the session, the receiver reports
 disconnection. Call `start()` again and begin a new receive loop to reuse the
-same receiver. On other platforms `FrameReceiver` is an alias for the standard
-library receiver.
+same receiver. On Linux the queue keeps the latest two frames and clears on
+`stop()`. Wayland recording requires the user to select the requested monitor
+in the Portal and requires the Portal to report its position and size.
 
 The recording smoke test works on macOS and Windows. It records a region of the
 primary display as a three-second silent H.264 MP4 and verifies that capture
@@ -317,6 +318,11 @@ Use `Monitor::capture_image_hdr()` for HDR monitor screenshots on Apple Silicon 
 To request HDR recording, set `VideoRecorderOptions::default().dynamic_range(DynamicRange::Hdr)`. On Windows, use the default DXGI backend. WGC records in SDR. Check `frame.hdr` on each frame. HDR frames carry their pixels there and have an empty `frame.raw`. SDR frames carry RGBA bytes in `frame.raw`.
 
 **Source compatibility.** Complete struct literals for `VideoRecorderOptions` and `Frame` now require `dynamic_range` and `hdr`, respectively. Use the options builder and `Frame::new` or `Frame::new_at` for SDR frames, or add the new fields to existing literals. Use `..` in destructuring patterns when you only need selected fields.
+
+On Wayland, X11 window-to-monitor lookup matches XRandR and native Wayland outputs
+by name when native outputs are available. Reporting a primary monitor also
+requires a matching XRandR output. If primary information is unavailable,
+`Monitor::is_primary()` returns `XCapError::NotSupported`.
 
 ## Linux System Requirements
 
