@@ -3,6 +3,30 @@ set -u
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 host="$(uname -s)" || exit 1
+
+if [[ "$host" == Linux ]]; then
+    runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    export XDG_RUNTIME_DIR="$runtime_dir"
+
+    if [[ -z "${WAYLAND_DISPLAY:-}" && -S "$runtime_dir/wayland-0" ]]; then
+        export WAYLAND_DISPLAY=wayland-0
+    fi
+    if [[ -z "${DISPLAY:-}" && -S /tmp/.X11-unix/X0 ]]; then
+        export DISPLAY=:0
+    fi
+    if [[ -z "${XAUTHORITY:-}" ]]; then
+        for authority in "$runtime_dir"/.mutter-Xwaylandauth.*; do
+            if [[ -r "$authority" ]]; then
+                export XAUTHORITY="$authority"
+                break
+            fi
+        done
+    fi
+    if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "$runtime_dir/bus" ]]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
+    fi
+fi
+
 mkdir -p "$root/target/examples" || exit 1
 run_dir="$(mktemp -d "$root/target/examples/run-XXXXXX")" || exit 1
 cd -- "$run_dir" || exit 1
