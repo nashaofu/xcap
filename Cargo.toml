@@ -9,10 +9,6 @@ homepage = "https://github.com/nashaofu/xcap"
 repository = "https://github.com/nashaofu/xcap.git"
 keywords = ["screen", "monitor", "window", "capture", "image"]
 
-[workspace]
-members = ["."]
-resolver = "3"
-
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
@@ -20,11 +16,6 @@ image = ["image/default"]
 wgc = [
     "windows/Graphics_Capture",
     "windows/Graphics_DirectX_Direct3D11",
-    "windows/Win32_Graphics_Gdi",
-    "windows/Win32_Graphics_Dxgi",
-    "windows/Win32_Graphics_Direct3D",
-    "windows/Win32_Graphics_Direct3D11",
-    "windows/Win32_Graphics_Dxgi_Common",
     "windows/Win32_System_WinRT_Direct3D11",
     "windows/Win32_System_WinRT_Graphics_Capture",
 ]
@@ -124,10 +115,9 @@ windows = { version = "0.101.0", features = [
 
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 url = "2.5.9"
-ashpd = { version = "0.14.0", default-features = false, features = ["async-io", "pipewire", "screencast", "screenshot"] }
+ashpd = { version = "0.14.0", default-features = false, features = ["async-io", "screencast", "screenshot"] }
 pollster = "1.0.3"
 rand = "0.10.5"
-serde = { version = "1.0.230", default-features = false, features = ["std"] }
 pipewire = "0.10.1"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
