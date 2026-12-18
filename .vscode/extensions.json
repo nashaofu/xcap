@@ -1,9 +1,9 @@
 {
-    "recommendations": [
-        "streetsidesoftware.code-spell-checker",
-        "wengerk.highlight-bad-chars",
-        "editorconfig.editorconfig",
-        "tamasfe.even-better-toml",
-        "rust-lang.rust-analyzer"
-    ]
+  "recommendations": [
+    "streetsidesoftware.code-spell-checker",
+    "wengerk.highlight-bad-chars",
+    "editorconfig.editorconfig",
+    "tamasfe.even-better-toml",
+    "rust-lang.rust-analyzer"
+  ]
 }

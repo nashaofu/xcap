@@ -9,4 +9,3 @@ rustflags = ["-C", "linker=clang", "-C", "link-arg=--target=x86_64-linux-ohos"]
 
 [target.armv7-unknown-linux-ohos]
 rustflags = ["-C", "linker=clang", "-C", "link-arg=--target=armv7-linux-ohos"]
-
