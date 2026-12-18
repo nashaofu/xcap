@@ -1,0 +1,9 @@
+{
+  "features": {
+    "ghcr.io/devcontainers/features/desktop-lite:1": {
+      "version": "1.2.11",
+      "resolved": "ghcr.io/devcontainers/features/desktop-lite@sha256:496de55654945872c8e252636505da52496325c74b30a5c9dedeac60f50f38ca",
+      "integrity": "sha256:496de55654945872c8e252636505da52496325c74b30a5c9dedeac60f50f38ca"
+    }
+  }
+}

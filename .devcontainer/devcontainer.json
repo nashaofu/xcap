@@ -1,50 +1,30 @@
-// For format details, see https://aka.ms/devcontainer.json. For config options, see the
-// README at: https://github.com/devcontainers/templates/tree/main/src/rust
 {
-    "name": "Rust",
-    // Or use a Dockerfile or Docker Compose file. More info: https://containers.dev/guide/dockerfile
-    "image": "mcr.microsoft.com/devcontainers/rust:1-1-bullseye",
-    "features": {
-        "ghcr.io/devcontainers/features/desktop-lite:1": {
-            "version": "latest",
-            "noVncVersion": "1.2.0",
-            "password": "noPassword",
-            "webPort": "6080",
-            "vncPort": "5901"
-        }
-    },
-
-    // Use 'mounts' to make the cargo cache persistent in a Docker Volume.
-    // "mounts": [
-    // 	{
-    // 		"source": "devcontainer-cargo-cache-${devcontainerId}",
-    // 		"target": "/usr/local/cargo",
-    // 		"type": "volume"
-    // 	}
-    // ]
-
-    // Features to add to the dev container. More info: https://containers.dev/features.
-    // "features": {},
-
-    // Use 'forwardPorts' to make a list of ports inside the container available locally.
-    "forwardPorts": [6080, 5901],
-
-    // Use 'postCreateCommand' to run commands after the container is created.
-    // "postCreateCommand": "rustc --version",
-
-    // Configure tool-specific properties.
-    "customizations": {
-        "vscode": {
-            "extensions": [
-                "streetsidesoftware.code-spell-checker",
-                "wengerk.highlight-bad-chars",
-                "editorconfig.editorconfig",
-                "tamasfe.even-better-toml",
-                "rust-lang.rust-analyzer"
-            ]
-        }
+  "name": "XCap Linux (Debian 13)",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "features": {
+    "ghcr.io/devcontainers/features/desktop-lite:1": {
+      "password": "noPassword"
     }
-
-    // Uncomment to connect as root instead. More info: https://aka.ms/dev-containers-non-root.
-    // "remoteUser": "root"
+  },
+  "forwardPorts": [6080],
+  "portsAttributes": {
+    "6080": {
+      "label": "XCap X11 desktop (noVNC)",
+      "onAutoForward": "notify"
+    }
+  },
+  "remoteUser": "vscode",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "streetsidesoftware.code-spell-checker",
+        "wengerk.highlight-bad-chars",
+        "editorconfig.editorconfig",
+        "tamasfe.even-better-toml",
+        "rust-lang.rust-analyzer"
+      ]
+    }
+  }
 }
