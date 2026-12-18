@@ -18,10 +18,11 @@ use crate::{
     video_recorder::{CaptureRegion, DeliveryGate, FrameBufferPool, VideoRecorderOptions},
 };
 
-use super::wgc::{WgcDevice, get_next_frame, with_wgc_device};
+use super::wgc::{WgcDevice, get_next_frame, release_if_removed, with_wgc_device};
 
 #[derive(Debug)]
 struct WgcRuntime {
+    device: WgcDevice,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     session_closed: bool,
@@ -99,19 +100,18 @@ impl ImplVideoRecorder {
         let gate = self.gate.clone();
         let buffer_pool = self.buffer_pool.clone();
         let created = self.created;
-        let device = device.clone();
+        let callback_device = device.clone();
 
         frame_pool.FrameArrived(
             &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                 move |frame_pool, _| {
                     let now = created.elapsed();
                     let mut frame =
-                        get_next_frame(frame_pool, &device, region, buffer_pool.as_ref()).map_err(
-                            |error| {
+                        get_next_frame(frame_pool, &callback_device, region, buffer_pool.as_ref())
+                            .map_err(|error| {
                                 log::error!("wgc get_next_frame failed: {error}");
                                 WindowsError::empty()
-                            },
-                        )?;
+                            })?;
                     frame.timestamp = now;
 
                     gate.deliver(generation, frame);
@@ -148,6 +148,7 @@ impl ImplVideoRecorder {
         }
 
         Ok(WgcRuntime {
+            device: device.clone(),
             frame_pool,
             session,
             session_closed: false,
@@ -187,12 +188,18 @@ impl ImplVideoRecorder {
 
     pub fn start(&self) -> XCapResult<()> {
         let mut runtime = self.runtime.lock()?;
-        if runtime.is_some() {
-            return if self.gate.is_running() {
-                Ok(())
-            } else {
-                Err(crate::XCapError::new("WGC cleanup is pending; retry stop"))
-            };
+        if let Some(current) = runtime.as_mut() {
+            if !current.device.is_removed() {
+                return if self.gate.is_running() {
+                    Ok(())
+                } else {
+                    Err(crate::XCapError::new("WGC cleanup is pending; retry stop"))
+                };
+            }
+            // A removed device stops frame callbacks; rebuild on a new device.
+            self.gate.stop();
+            current.close()?;
+            *runtime = None;
         }
 
         let generation = self.gate.start();
@@ -206,12 +213,14 @@ impl ImplVideoRecorder {
         *runtime = Some(new_runtime);
         if let Err(error) = runtime.as_ref().unwrap().session.StartCapture() {
             self.gate.stop();
+            let mut error = error.into();
             if let Some(current) = runtime.as_mut() {
+                error = release_if_removed(&current.device, error);
                 if current.close().is_ok() {
                     *runtime = None;
                 }
             }
-            return Err(error.into());
+            return Err(error);
         }
 
         Ok(())

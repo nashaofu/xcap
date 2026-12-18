@@ -21,7 +21,7 @@ use windows::{
         Graphics::{
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_TEXTURE2D_DESC, ID3D11Device,
-                ID3D11DeviceContext, ID3D11Texture2D,
+                ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
             },
             Dxgi::IDXGIDevice,
             Gdi::HMONITOR,
@@ -44,9 +44,12 @@ use super::utils::{create_d3d_device, texture_to_frame};
 /// The D3D11 device shared by WGC captures.
 ///
 /// Windows can remove a device at any time (driver reset or update, adapter
-/// change). A removed device never recovers, so it is cached only until a
-/// capture finds it removed; the next capture then creates a new one.
-#[derive(Clone)]
+/// change). A removed device never recovers, so it is cached only until it is
+/// found removed; the next capture then creates a new one.
+///
+/// Frame pool callbacks run on worker threads and share the immediate context,
+/// so the device is created with multithread protection.
+#[derive(Clone, Debug)]
 pub(super) struct WgcDevice {
     d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
@@ -58,6 +61,12 @@ static WGC_DEVICE: Mutex<Option<WgcDevice>> = Mutex::new(None);
 impl WgcDevice {
     fn create() -> XCapResult<Self> {
         let d3d_device = create_d3d_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT, None)?;
+        // Returns the previous setting, which a new device doesn't need.
+        let _ = unsafe {
+            d3d_device
+                .cast::<ID3D11Multithread>()?
+                .SetMultithreadProtected(true)
+        };
         let d3d_context = unsafe { d3d_device.GetImmediateContext()? };
         let dxgi_device = d3d_device.cast::<IDXGIDevice>()?;
         Ok(Self {
@@ -71,11 +80,16 @@ impl WgcDevice {
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&self.dxgi_device)? };
         Ok(inspectable.cast::<IDirect3DDevice>()?)
     }
+
+    pub(super) fn is_removed(&self) -> bool {
+        unsafe { self.d3d_device.GetDeviceRemovedReason() }.is_err()
+    }
 }
 
 /// Runs `capture` on the shared device, creating it if needed.
 ///
-/// If `capture` fails and Windows has removed the device, the device is
+/// A cached device that Windows has removed is replaced before `capture`
+/// runs. If `capture` fails and Windows has removed the device, the device is
 /// dropped and the error carries the HRESULT from `GetDeviceRemovedReason`.
 pub(super) fn with_wgc_device<T>(
     capture: impl FnOnce(&WgcDevice) -> XCapResult<T>,
@@ -83,14 +97,18 @@ pub(super) fn with_wgc_device<T>(
     let device = {
         let mut cached = WGC_DEVICE.lock()?;
         match cached.as_ref() {
-            Some(device) => device.clone(),
-            None => cached.insert(WgcDevice::create()?).clone(),
+            Some(device) if !device.is_removed() => device.clone(),
+            _ => cached.insert(WgcDevice::create()?).clone(),
         }
     };
     capture(&device).map_err(|error| release_if_removed(&device, error))
 }
 
-fn release_if_removed(device: &WgcDevice, error: XCapError) -> XCapError {
+/// Drops `device` from the cache if Windows has removed it.
+///
+/// Returns `error` unchanged while the device is usable. Otherwise the
+/// returned error carries the HRESULT from `GetDeviceRemovedReason`.
+pub(super) fn release_if_removed(device: &WgcDevice, error: XCapError) -> XCapError {
     let Err(reason) = (unsafe { device.d3d_device.GetDeviceRemovedReason() }) else {
         return error;
     };
