@@ -81,8 +81,15 @@ impl WgcDevice {
         Ok(inspectable.cast::<IDirect3DDevice>()?)
     }
 
+    /// Reports whether Windows has removed the device.
+    ///
+    /// An idle device may not notice a driver reset yet, so this flushes the
+    /// immediate context before it reads the removal reason.
     pub(super) fn is_removed(&self) -> bool {
-        unsafe { self.d3d_device.GetDeviceRemovedReason() }.is_err()
+        unsafe {
+            self.d3d_context.Flush();
+            self.d3d_device.GetDeviceRemovedReason().is_err()
+        }
     }
 }
 
@@ -98,7 +105,12 @@ pub(super) fn with_wgc_device<T>(
         let mut cached = WGC_DEVICE.lock()?;
         match cached.as_ref() {
             Some(device) if !device.is_removed() => device.clone(),
-            _ => cached.insert(WgcDevice::create()?).clone(),
+            previous => {
+                if previous.is_some() {
+                    log::warn!("D3D11 device removed; creating a new one");
+                }
+                cached.insert(WgcDevice::create()?).clone()
+            }
         }
     };
     capture(&device).map_err(|error| release_if_removed(&device, error))

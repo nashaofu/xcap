@@ -5,67 +5,62 @@
 //!
 //!     cargo run --example wgc_device_lost_record --features wgc
 //!
-//! After frames start, press Win+Ctrl+Shift+B to restart the graphics driver.
-//! When frames stop for 3 seconds, the example calls `start()`, and then
-//! `stop()` and `start()` if frames still don't arrive. It exits with success
-//! when frames arrive after a restart, and with an error after 2 minutes.
+//! When asked, press Win+Ctrl+Shift+B to restart the graphics driver, wait for
+//! the screen to come back, then press Enter. If no frame arrives for 3
+//! seconds, the example calls `start()`, and then `stop()` and `start()`. It
+//! exits with success if a frame arrives within 30 seconds after the restart.
+//!
+//! Run it on an unfixed build too. There, frames don't come back, which shows
+//! that the restart reached this process.
 
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use xcap::{Monitor, VideoRecorder};
 
 const STALL: Duration = Duration::from_secs(3);
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: Duration = Duration::from_secs(30);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let monitor = Monitor::from_point(100, 100)?;
     let (recorder, frames) = monitor.video_recorder()?;
     recorder.start()?;
-    println!("Recording. Press Win+Ctrl+Shift+B after frames start.");
+    frames
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "no frame before the restart; keep the screen changing")?;
+    println!("Recording.");
+    println!("Press Win+Ctrl+Shift+B, wait for the screen to come back, then press Enter.");
+    io::stdin().read_line(&mut String::new())?;
+    while frames.try_recv().is_ok() {}
 
     let start = Instant::now();
-    let mut received = 0;
-    let mut restarted = false;
     let mut stalls = 0;
     while start.elapsed() < LIMIT {
         match frames.recv_timeout(STALL) {
-            Ok(_) if restarted => {
-                println!(
-                    "{:>3}s frames resumed after the restart",
-                    start.elapsed().as_secs()
-                );
+            Ok(_) => {
+                println!("{:>3}s frames resumed", start.elapsed().as_secs());
                 recorder.stop()?;
                 return Ok(());
             }
-            Ok(_) => {
-                received += 1;
-                if received == 1 {
-                    println!("{:>3}s first frame", start.elapsed().as_secs());
-                }
-            }
-            Err(_) if received == 0 => println!("No frames yet; keep the screen changing."),
             Err(_) => {
                 stalls += 1;
-                restarted = true;
-                println!("{:>3}s frames stopped", start.elapsed().as_secs());
-                restart(&recorder, stalls)?;
+                println!("{:>3}s no frames", start.elapsed().as_secs());
+                restart(&recorder, stalls);
             }
         }
     }
 
     recorder.stop()?;
-    Err("frames did not resume within 2 minutes".into())
+    Err("frames did not resume within 30 seconds".into())
 }
 
-fn restart(recorder: &VideoRecorder, stalls: u32) -> Result<(), Box<dyn std::error::Error>> {
+fn restart(recorder: &VideoRecorder, stalls: u32) {
     if stalls == 1 {
-        let result = recorder.start();
-        println!("start() -> {result:?}");
-        return Ok(());
+        println!("start() -> {:?}", recorder.start());
+        return;
     }
-    let stopped = recorder.stop();
-    println!("stop() -> {stopped:?}");
-    let started = recorder.start();
-    println!("start() -> {started:?}");
-    Ok(())
+    println!("stop() -> {:?}", recorder.stop());
+    println!("start() -> {:?}", recorder.start());
 }

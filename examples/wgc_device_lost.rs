@@ -4,19 +4,22 @@
 //!
 //!     cargo run --example wgc_device_lost --features wgc -- "TITLE"
 //!
-//! While it captures every 2 seconds, press Win+Ctrl+Shift+B to restart the
-//! graphics driver. The example exits with success after a failed capture is
-//! followed by a successful one, and with an error after 2 minutes otherwise.
+//! When asked, press Win+Ctrl+Shift+B to restart the graphics driver, wait for
+//! the screen to come back, then press Enter. The example exits with success if
+//! a capture works within 30 seconds after the restart.
+//!
+//! Run it on an unfixed build too. There, every capture after the restart
+//! fails, which shows that the restart reached this process.
 
 use std::{
-    thread,
+    io, thread,
     time::{Duration, Instant},
 };
 
 use xcap::Window;
 
 const INTERVAL: Duration = Duration::from_secs(2);
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: Duration = Duration::from_secs(30);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let title = std::env::args()
@@ -26,22 +29,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .find(|window| window.title().is_ok_and(|text| text.contains(&title)))
         .ok_or_else(|| format!("no window title contains {title:?}"))?;
-    println!(
-        "Capturing {:?}. Press Win+Ctrl+Shift+B now.",
-        window.title()?
-    );
+
+    let image = window.capture_image()?;
+    println!("Before the restart: ok {:?}", image.dimensions());
+    println!("Press Win+Ctrl+Shift+B, wait for the screen to come back, then press Enter.");
+    io::stdin().read_line(&mut String::new())?;
 
     let start = Instant::now();
     let mut failures = 0;
     while start.elapsed() < LIMIT {
         let elapsed = start.elapsed().as_secs();
         match window.capture_image() {
-            Ok(image) if failures > 0 => {
+            Ok(image) => {
                 println!("{elapsed:>3}s ok {:?}", image.dimensions());
-                println!("Recovered after {failures} failed capture(s).");
+                println!("Capture works after the restart ({failures} failed first).");
                 return Ok(());
             }
-            Ok(image) => println!("{elapsed:>3}s ok {:?}", image.dimensions()),
             Err(error) => {
                 failures += 1;
                 println!("{elapsed:>3}s failed: {error}");
@@ -49,10 +52,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         thread::sleep(INTERVAL);
     }
-
-    if failures == 0 {
-        Err("no capture failed; the driver restart did not reach this process".into())
-    } else {
-        Err(format!("still failing after {failures} attempt(s)").into())
-    }
+    Err(format!("capture still fails after {failures} attempt(s)").into())
 }

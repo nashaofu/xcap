@@ -197,8 +197,11 @@ impl ImplVideoRecorder {
                 };
             }
             // A removed device stops frame callbacks; rebuild on a new device.
+            // Its session can't deliver frames, so drop it even if Close fails.
             self.gate.stop();
-            current.close()?;
+            if let Err(error) = current.close() {
+                log::warn!("Failed to close WgcRuntime on a removed device: {error}");
+            }
             *runtime = None;
         }
 
