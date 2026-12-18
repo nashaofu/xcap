@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::{
-    Foundation::TypedEventHandler,
+    Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::DirectXPixelFormat,
@@ -142,7 +142,8 @@ impl ImplVideoRecorder {
             Some(_) => None,
         };
         if let Some(interval) = min_update_interval
-            && let Err(e) = session.SetMinUpdateInterval(interval.into())
+            && let Ok(interval) = TimeSpan::try_from(interval)
+            && let Err(e) = session.SetMinUpdateInterval(interval)
         {
             log::debug!("SetMinUpdateInterval failed, using system default: {e:?}");
         }
