@@ -7,7 +7,7 @@ use ashpd::{
 use image::RgbaImage;
 use scopeguard::defer;
 
-use super::{utils::png_to_rgba_image, wayland_screencopy};
+use super::{capture::global_region, impl_monitor::ImplMonitor, wayland_screencopy};
 use crate::{
     error::{XCapError, XCapResult},
     platform::utils::safe_uri_to_path,
@@ -48,9 +48,8 @@ async fn org_gnome_shell_screenshot(
         .await
         .map_err(|e| XCapError::new(e.to_string()))?;
 
-    let rgba_image = png_to_rgba_image(&filename, 0, 0, width, height)?;
-
-    Ok(rgba_image)
+    // ScreenshotArea has already cropped in compositor coordinates.
+    Ok(image::open(&path)?.into_rgba8())
 }
 
 /// https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html
@@ -69,24 +68,93 @@ async fn org_freedesktop_portal_screenshot(
         .map_err(|e| XCapError::new(e.to_string()))?;
 
     let filename = safe_uri_to_path(screenshot_response.uri().as_str())?;
-    let image = png_to_rgba_image(&filename, x, y, width, height);
-    if let Err(error) = fs::remove_file(&filename) {
-        log::debug!("failed to remove portal screenshot {filename:?}: {error}");
+    defer! { let _ = fs::remove_file(&filename); }
+    let image = image::open(&filename)?;
+    let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    for monitor in ImplMonitor::all()? {
+        let left = i64::from(monitor.x()?);
+        let top = i64::from(monitor.y()?);
+        bounds[0] = bounds[0].min(left);
+        bounds[1] = bounds[1].min(top);
+        bounds[2] = bounds[2].max(left + i64::from(monitor.width()?));
+        bounds[3] = bounds[3].max(top + i64::from(monitor.height()?));
     }
-    image
+    let [x, y, w, h] = portal_region(
+        bounds,
+        [image.width(), image.height()],
+        [x, y, width, height],
+    )?;
+    Ok(image.crop_imm(x, y, w, h).into_rgba8())
+}
+
+// Portal screenshots have no per-output metadata. Only crop a desktop canvas
+// whose aspect ratio agrees with the logical layout to within pixel rounding.
+fn portal_region(
+    [left, top, right, bottom]: [i64; 4],
+    [pw, ph]: [u32; 2],
+    [x, y, w, h]: [i32; 4],
+) -> XCapResult<[u32; 4]> {
+    let invalid = || XCapError::new("Cannot map desktop coordinates to portal screenshot");
+    if right <= left || bottom <= top || w <= 0 || h <= 0 {
+        return Err(invalid());
+    }
+    let (dw, dh) = (right - left, bottom - top);
+    let (x, y) = (i64::from(x) - left, i64::from(y) - top);
+    let (end_x, end_y) = (x + i64::from(w), y + i64::from(h));
+    if x < 0
+        || y < 0
+        || end_x > dw
+        || end_y > dh
+        || (i128::from(pw) * i128::from(dh) - i128::from(ph) * i128::from(dw)).abs()
+            > i128::from(dw.max(dh))
+    {
+        return Err(invalid());
+    }
+    let edge = |v: i64, size: i64, pixels: u32| {
+        ((v as f64 / size as f64) * f64::from(pixels)).round() as u32
+    };
+    let (left, top) = (edge(x, dw, pw), edge(y, dh, ph));
+    let (width, height) = (edge(end_x, dw, pw) - left, edge(end_y, dh, ph) - top);
+    if width == 0 || height == 0 {
+        return Err(invalid());
+    }
+    Ok([left, top, width, height])
+}
+
+#[test]
+fn portal_maps_negative_origins_and_scaled_edges() {
+    let desktop = [-1920, -100, 1920, 980];
+    let image = [5760, 1620];
+    assert_eq!(
+        portal_region(desktop, image, [-1920, -100, 1920, 1080]).unwrap(),
+        [0, 0, 2880, 1620]
+    );
+    assert_eq!(
+        portal_region(desktop, image, [0, 0, 1920, 980]).unwrap(),
+        [2880, 150, 2880, 1470]
+    );
+    assert!(portal_region(desktop, image, [-1921, 0, 1, 1]).is_err());
+    assert!(portal_region(desktop, [1920, 1080], [0, 0, 1, 1]).is_err());
 }
 
 static DBUS_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn wayland_capture(x: i32, y: i32, width: i32, height: i32) -> XCapResult<RgbaImage> {
-    match wayland_screencopy::capture(x, y, width, height) {
+pub(super) fn wayland_capture(
+    monitor: &ImplMonitor,
+    region: Option<[u32; 4]>,
+) -> XCapResult<RgbaImage> {
+    match wayland_screencopy::capture(monitor, region) {
         Ok(image) => return Ok(image),
+        Err(error @ XCapError::InvalidCaptureRegion(_)) => return Err(error),
         Err(error) => log::debug!("Wayland screencopy failed: {error}"),
     }
 
     let _lock = DBUS_LOCK.lock()?;
-
-    pollster::block_on(async {
+    // D-Bus backends address a rectangle rather than an output. The layout
+    // may change while waiting for the lock or the portal permission dialog.
+    let bounds = monitor.current_wayland_bounds()?;
+    let [x, y, width, height] = global_region(bounds, region)?;
+    let image = pollster::block_on(async {
         let conn = zbus::Connection::session()
             .await
             .map_err(|e| XCapError::new(e.to_string()))?;
@@ -97,7 +165,13 @@ pub fn wayland_capture(x: i32, y: i32, width: i32, height: i32) -> XCapResult<Rg
                 org_freedesktop_portal_screenshot(x, y, width, height).await
             }
         }
-    })
+    })?;
+    if monitor.current_wayland_bounds()? != bounds {
+        return Err(XCapError::WaylandError(
+            "Monitor layout changed during screenshot".into(),
+        ));
+    }
+    Ok(image)
 }
 #[test]
 fn screnshot_multithreaded() {

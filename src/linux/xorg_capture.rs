@@ -45,7 +45,17 @@ pub fn xorg_capture(
     height: u32,
 ) -> XCapResult<RgbaImage> {
     let (conn, _) = Connection::connect(None)?;
+    capture_on(&conn, window, x, y, width, height)
+}
 
+pub(super) fn capture_on(
+    conn: &Connection,
+    window: Window,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> XCapResult<RgbaImage> {
     let setup = conn.get_setup();
 
     let invalid_geometry = |_| XCapError::new("Capture geometry is outside the X11 protocol range");

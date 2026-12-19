@@ -32,6 +32,11 @@ run_dir="$(mktemp -d "$root/target/examples/run-XXXXXX")" || exit 1
 cd -- "$run_dir" || exit 1
 mkdir -p target || exit 1
 
+on_windows=false
+case "$host" in
+  MINGW*|MSYS*|CYGWIN*) on_windows=true ;;
+esac
+
 passed=0
 failed=0
 skipped=0
@@ -45,15 +50,25 @@ for source in "$root"/examples/*.rs; do
     focused_window)
       args+=(--once)
       ;;
-    monitor_record_smoke|monitor_record_options|monitor_record_region)
-      case "$host" in
-        Darwin|MINGW*|MSYS*|CYGWIN*) ;;
-        *)
-          printf 'SKIP %s (macOS and Windows only)\n' "$name"
-          skipped=$((skipped + 1))
-          continue
-          ;;
-      esac
+    wgc_device_lost|wgc_device_lost_record)
+      # These require a manual graphics driver reset, even with WGC enabled.
+      printf 'SKIP %s (manual Windows test, requires --features wgc)\n' "$name"
+      skipped=$((skipped + 1))
+      continue
+      ;;
+    windows_window_capture)
+      if [[ "$on_windows" != true ]]; then
+        printf 'SKIP %s (Windows only)\n' "$name"
+        skipped=$((skipped + 1))
+        continue
+      fi
+      ;;
+    capture_image_hdr|monitor_record_smoke|monitor_record_options|monitor_record_region)
+      if [[ "$host" != Darwin && "$on_windows" != true ]]; then
+        printf 'SKIP %s (macOS and Windows only)\n' "$name"
+        skipped=$((skipped + 1))
+        continue
+      fi
       if [[ "$name" == monitor_record_smoke ]] && ! command -v ffmpeg >/dev/null 2>&1; then
         printf 'FAIL %s (ffmpeg is required on PATH)\n' "$name"
         failed=$((failed + 1))

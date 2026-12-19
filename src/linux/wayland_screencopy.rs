@@ -7,6 +7,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Read},
     os::fd::AsFd,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -17,7 +18,7 @@ use rustix::{
 };
 use scopeguard::defer;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{
         wl_buffer::WlBuffer,
         wl_callback::{self, WlCallback},
@@ -36,6 +37,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
+use super::{capture::global_region, impl_monitor::ImplMonitor};
 use crate::{XCapError, XCapResult};
 
 fn wayland_error(error: impl ToString) -> XCapError {
@@ -70,6 +72,7 @@ impl Region {
 #[derive(Clone)]
 struct Output {
     proxy: WlOutput,
+    xdg: Option<ZxdgOutputV1>,
     global_name: u32,
     name: String,
     refresh: i32,
@@ -112,7 +115,7 @@ struct State {
     output_manager: Option<ZxdgOutputManagerV1>,
     shm: Option<WlShm>,
     screencopy: Option<ZwlrScreencopyManagerV1>,
-    synced: bool,
+    synced: Option<WlCallback>,
     buffer: Option<BufferInfo>,
     ready: bool,
     y_invert: bool,
@@ -126,11 +129,32 @@ struct Session {
     deadline: Instant,
 }
 
+// connect_to_env takes ownership of WAYLAND_SOCKET and unsets it. Keep the
+// queue and its registry bindings together for the lifetime of that connection.
+static INHERITED: Mutex<Option<Session>> = Mutex::new(None);
+
+pub(super) fn has_inherited_socket() -> bool {
+    let session = INHERITED.lock().unwrap_or_else(|e| e.into_inner());
+    session.is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
+}
+
+fn with_session<T>(f: impl FnOnce(&mut Session) -> XCapResult<T>) -> XCapResult<T> {
+    let mut inherited = INHERITED.lock()?;
+    if inherited.is_none() && std::env::var_os("WAYLAND_SOCKET").is_some() {
+        *inherited = Some(Session::new()?);
+    }
+    if let Some(session) = inherited.as_mut() {
+        return f(session);
+    }
+    drop(inherited);
+    f(&mut Session::new()?)
+}
+
 impl Session {
     fn new() -> XCapResult<Self> {
         let connection = Connection::connect_to_env().map_err(wayland_error)?;
         let queue = connection.new_event_queue();
-        let mut session = Self {
+        let session = Self {
             connection,
             queue,
             state: State::default(),
@@ -140,19 +164,30 @@ impl Session {
             .connection
             .display()
             .get_registry(&session.queue.handle(), ());
-        session.sync()?;
-        // Output bindings made while dispatching the registry need another sync.
-        session.sync()?;
-        let manager = session
+        Ok(session)
+    }
+
+    fn refresh(&mut self) -> XCapResult<()> {
+        self.deadline = Instant::now() + Duration::from_secs(10);
+        self.state.failure = None;
+        self.sync()?;
+        let manager = self
             .state
             .output_manager
             .as_ref()
             .ok_or_else(|| wayland_error("Compositor does not support xdg-output"))?;
-        for output in &session.state.outputs {
-            manager.get_xdg_output(&output.proxy, &session.queue.handle(), output.global_name);
+        for output in &mut self.state.outputs {
+            if output.xdg.is_none() {
+                output.xdg = Some(manager.get_xdg_output(
+                    &output.proxy,
+                    &self.queue.handle(),
+                    output.global_name,
+                ));
+            }
         }
-        session.sync()?;
-        if !session
+        // The new wl_output and xdg_output bindings need another round trip.
+        self.sync()?;
+        if !self
             .state
             .outputs
             .iter()
@@ -160,13 +195,13 @@ impl Session {
         {
             return Err(wayland_error("No outputs with valid logical dimensions"));
         }
-        Ok(session)
+        Ok(())
     }
 
     fn sync(&mut self) -> XCapResult<()> {
-        self.state.synced = false;
-        self.connection.display().sync(&self.queue.handle(), ());
-        self.wait_until(|state| state.synced)
+        // A timed-out request on an inherited connection can complete later.
+        let callback = self.connection.display().sync(&self.queue.handle(), ());
+        self.wait_until(|state| state.synced.as_ref() == Some(&callback))
     }
 
     fn wait_until(&mut self, done: impl Fn(&State) -> bool) -> XCapResult<()> {
@@ -301,100 +336,170 @@ pub(super) struct MonitorInfo {
     pub frequency: f32,
 }
 
-pub(super) fn monitors() -> XCapResult<Vec<MonitorInfo>> {
-    let session = Session::new()?;
-    Ok(session
-        .state
-        .outputs
-        .iter()
-        .filter_map(|output| {
-            let scale = output.scale()? as f32;
-            let rotation = match output.transform {
-                Transform::_90 | Transform::Flipped90 => 90.0,
-                Transform::_180 | Transform::Flipped180 => 180.0,
-                Transform::_270 | Transform::Flipped270 => 270.0,
-                _ => 0.0,
-            };
-            Some(MonitorInfo {
-                id: output.global_name,
-                name: output.name.clone(),
-                x: output.region.x,
-                y: output.region.y,
-                width: output.region.width as u32,
-                height: output.region.height as u32,
-                scale,
-                rotation,
-                frequency: output.refresh as f32 / 1000.0,
-            })
-        })
-        .collect())
+impl MonitorInfo {
+    fn matches_output(&self, id: u32, name: &str) -> bool {
+        self.id == id && (self.name.is_empty() || self.name == name)
+    }
+
+    pub(super) fn bounds_in(&self, outputs: &[Self]) -> XCapResult<[i32; 4]> {
+        let current = outputs
+            .iter()
+            .find(|info| self.matches_output(info.id, &info.name))
+            .ok_or_else(|| wayland_error("Wayland output disconnected or replaced"))?;
+        Ok([
+            current.x,
+            current.y,
+            i32::try_from(current.width).map_err(wayland_error)?,
+            i32::try_from(current.height).map_err(wayland_error)?,
+        ])
+    }
 }
 
-/// Capture a region in the compositor's global logical coordinate space.
-pub(super) fn capture(x: i32, y: i32, width: i32, height: i32) -> XCapResult<RgbaImage> {
-    if width <= 0 || height <= 0 {
-        return Err(XCapError::InvalidCaptureRegion(
-            "Dimensions must be positive".into(),
-        ));
-    }
-    let mut session = Session::new()?;
-    let requested = Region {
-        x,
-        y,
-        width,
-        height,
+#[test]
+fn follows_output_identity_across_layout_changes() {
+    let a = MonitorInfo {
+        id: 3,
+        name: "DP-1".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale: 1.0,
+        rotation: 0.0,
+        frequency: 60.0,
     };
-    let outputs: Vec<_> = session
-        .state
-        .outputs
-        .iter()
-        .filter_map(|output| {
-            output.scale()?;
-            output
-                .region
-                .intersection(requested)
-                .map(|region| (output.clone(), region))
-        })
-        .collect();
-    let scale = outputs
-        .iter()
-        .filter_map(|(output, _)| output.scale())
-        .fold(1.0, f64::max);
-    if outputs.is_empty() {
-        return Err(wayland_error(
-            "Capture region does not intersect any output",
-        ));
-    }
-    let result_width = scaled_dimension(width, scale)?;
-    let result_height = scaled_dimension(height, scale)?;
-    let mut result = empty_image(result_width, result_height)?;
-    for (output, region) in outputs {
-        let image = session.capture_output(&output, region)?;
-        // Derive both edges from the same origin so fractional scales do not
-        // introduce seams between adjacent outputs.
-        let left = scaled_offset(i64::from(region.x) - i64::from(x), scale)?;
-        let top = scaled_offset(i64::from(region.y) - i64::from(y), scale)?;
-        let right = scaled_offset(
-            i64::from(region.x) - i64::from(x) + i64::from(region.width),
-            scale,
-        )?;
-        let bottom = scaled_offset(
-            i64::from(region.y) - i64::from(y) + i64::from(region.height),
-            scale,
-        )?;
-        let image = if image.dimensions() == (right - left, bottom - top) {
-            image
+    let b = MonitorInfo {
+        id: 4,
+        name: "DP-2".into(),
+        ..a.clone()
+    };
+    let moved = MonitorInfo {
+        x: -1280,
+        y: 16,
+        width: 1280,
+        height: 720,
+        ..a.clone()
+    };
+    assert_eq!(
+        a.bounds_in(&[b.clone(), moved]).unwrap(),
+        [-1280, 16, 1280, 720]
+    );
+    assert!(a.bounds_in(&[b.clone()]).is_err());
+    assert!(a.bounds_in(&[MonitorInfo { id: 3, ..b }]).is_err());
+}
+
+pub(super) fn monitors() -> XCapResult<Vec<MonitorInfo>> {
+    with_session(|session| {
+        session.refresh()?;
+        Ok(session
+            .state
+            .outputs
+            .iter()
+            .filter_map(|output| {
+                let scale = output.scale()? as f32;
+                let rotation = match output.transform {
+                    Transform::_90 | Transform::Flipped90 => 90.0,
+                    Transform::_180 | Transform::Flipped180 => 180.0,
+                    Transform::_270 | Transform::Flipped270 => 270.0,
+                    _ => 0.0,
+                };
+                Some(MonitorInfo {
+                    id: output.global_name,
+                    name: output.name.clone(),
+                    x: output.region.x,
+                    y: output.region.y,
+                    width: output.region.width as u32,
+                    height: output.region.height as u32,
+                    scale,
+                    rotation,
+                    frequency: output.refresh as f32 / 1000.0,
+                })
+            })
+            .collect())
+    })
+}
+
+/// Resolve monitor-relative coordinates against the same outputs used for capture.
+pub(super) fn capture(monitor: &ImplMonitor, local: Option<[u32; 4]>) -> XCapResult<RgbaImage> {
+    with_session(|session| {
+        session.refresh()?;
+        let target = monitor.wayland.as_ref();
+        let bounds = if let Some(target) = target {
+            let output = session
+                .state
+                .outputs
+                .iter()
+                .find(|o| target.matches_output(o.global_name, &o.name) && o.scale().is_some())
+                .ok_or_else(|| wayland_error("Wayland output disconnected or replaced"))?;
+            let r = output.region;
+            [r.x, r.y, r.width, r.height]
         } else {
-            imageops::resize(
-                &image,
-                right - left,
-                bottom - top,
-                imageops::FilterType::Lanczos3,
-            )
+            monitor.current_wayland_bounds()?
         };
-        imageops::replace(&mut result, &image, i64::from(left), i64::from(top));
-    }
-    Ok(result)
+        let [x, y, width, height] = global_region(bounds, local)?;
+        let requested = Region {
+            x,
+            y,
+            width,
+            height,
+        };
+        let outputs: Vec<_> = session
+            .state
+            .outputs
+            .iter()
+            .filter_map(|output| {
+                output.scale()?;
+                let region = output.region.intersection(requested)?;
+                // Overlapping and mirrored outputs must not overwrite the target.
+                if let Some(target) = target
+                    && (!target.matches_output(output.global_name, &output.name)
+                        || region != requested)
+                {
+                    return None;
+                }
+                Some((output.clone(), region))
+            })
+            .collect();
+        let scale = outputs
+            .iter()
+            .filter_map(|(output, _)| output.scale())
+            .fold(1.0, f64::max);
+        if outputs.is_empty() {
+            return Err(wayland_error(
+                "Capture region does not intersect any output",
+            ));
+        }
+        let result_width = scaled_dimension(width, scale)?;
+        let result_height = scaled_dimension(height, scale)?;
+        let mut result = empty_image(result_width, result_height)?;
+        for (output, region) in outputs {
+            let image = session.capture_output(&output, region)?;
+            // Derive both edges from the same origin so fractional scales do not
+            // introduce seams between adjacent outputs.
+            let left = scaled_offset(i64::from(region.x) - i64::from(x), scale)?;
+            let top = scaled_offset(i64::from(region.y) - i64::from(y), scale)?;
+            let right = scaled_offset(
+                i64::from(region.x) - i64::from(x) + i64::from(region.width),
+                scale,
+            )?;
+            let bottom = scaled_offset(
+                i64::from(region.y) - i64::from(y) + i64::from(region.height),
+                scale,
+            )?;
+            let image = if image.dimensions() == (right - left, bottom - top) {
+                image
+            } else {
+                imageops::resize(
+                    &image,
+                    right - left,
+                    bottom - top,
+                    imageops::FilterType::Lanczos3,
+                )
+            };
+            imageops::replace(&mut result, &image, i64::from(left), i64::from(top));
+        }
+        Ok(result)
+    })
 }
 
 fn scaled_dimension(value: i32, scale: f64) -> XCapResult<u32> {
@@ -581,6 +686,7 @@ impl Dispatch<WlRegistry, ()> for State {
             } => match interface.as_str() {
                 "wl_output" if version >= 2 => state.outputs.push(Output {
                     proxy: registry.bind(name, version.min(4), qh, ()),
+                    xdg: None,
                     global_name: name,
                     name: String::new(),
                     refresh: 0,
@@ -604,7 +710,15 @@ impl Dispatch<WlRegistry, ()> for State {
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
-                state.outputs.retain(|output| output.global_name != name);
+                if let Some(index) = state.outputs.iter().position(|o| o.global_name == name) {
+                    let output = state.outputs.remove(index);
+                    if let Some(xdg) = output.xdg {
+                        xdg.destroy();
+                    }
+                    if output.proxy.version() >= 3 {
+                        output.proxy.release();
+                    }
+                }
             }
             _ => {}
         }
@@ -614,14 +728,14 @@ impl Dispatch<WlRegistry, ()> for State {
 impl Dispatch<WlCallback, ()> for State {
     fn event(
         state: &mut Self,
-        _: &WlCallback,
+        callback: &WlCallback,
         event: wl_callback::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            state.synced = true;
+            state.synced = Some(callback.clone());
         }
     }
 }
@@ -914,4 +1028,37 @@ mod tests {
         assert!(empty_image(0, 1).is_err());
         assert!(empty_image(u32::MAX, u32::MAX).is_err());
     }
+}
+
+// Exercise the one-shot descriptor in a child process without changing the
+// test runner's environment or using the real desktop.
+#[test]
+fn inherited_socket_survives_detection_and_repeated_access() {
+    use std::{
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        process::{Command, Stdio},
+    };
+    if std::env::var_os("XCAP_TEST_INHERITED_SOCKET").is_some() {
+        assert!(super::utils::wayland_detect());
+        assert_eq!(std::env::var("WAYLAND_SOCKET").unwrap(), "0");
+        let first = with_session(|session| Ok(session.connection.clone())).unwrap();
+        assert!(super::utils::wayland_detect());
+        with_session(|session| {
+            assert_eq!(first, session.connection);
+            Ok(())
+        })
+        .unwrap();
+        return;
+    }
+    let (client, _server) = UnixStream::pair().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("inherited_socket_survives_detection_and_repeated_access")
+        .env("XCAP_TEST_INHERITED_SOCKET", "1")
+        .env_remove("XDG_SESSION_TYPE")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("WAYLAND_SOCKET", "0")
+        .stdin(Stdio::from(OwnedFd::from(client)))
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

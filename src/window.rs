@@ -33,7 +33,11 @@ impl Window {
     pub fn id(&self) -> XCapResult<u32> {
         self.impl_window.id()
     }
-    /// The window process id
+    /// The window process ID.
+    ///
+    /// For X11 and XWayland windows, prefers the local client PID reported by
+    /// the X server via X-Resource 1.2. If unavailable, reads the client-provided
+    /// `_NET_WM_PID` property. The fallback value is unverified.
     pub fn pid(&self) -> XCapResult<u32> {
         self.impl_window.pid()
     }

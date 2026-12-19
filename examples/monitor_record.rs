@@ -1,51 +1,43 @@
 use std::{
-    thread,
+    error::Error,
+    sync::mpsc::RecvTimeoutError,
     time::{Duration, Instant},
 };
-use xcap::{Monitor, image::RgbaImage};
+use xcap::{FrameReceiver, Monitor, image::RgbaImage};
 
-fn main() {
-    let start = Instant::now();
-    let monitor = Monitor::from_point(100, 100).unwrap();
+fn receive_frames(frames: &FrameReceiver, save_first: bool) -> Result<usize, Box<dyn Error>> {
+    let first = frames.recv_timeout(Duration::from_secs(10))?;
+    if save_first {
+        let image = RgbaImage::from_raw(first.width, first.height, first.raw)
+            .ok_or("invalid RGBA frame")?;
+        std::fs::create_dir_all("target")?;
+        image.save("target/monitor_recorded.png")?;
+        println!("saved first frame: target/monitor_recorded.png");
+    }
 
-    let (video_recorder, sx) = monitor.video_recorder().unwrap();
-
-    thread::spawn(move || {
-        let mut prev = start.elapsed();
-        let mut saved_first_frame = false;
-        loop {
-            match sx.recv() {
-                Ok(frame) => {
-                    println!(
-                        "frame: {:?}, elapsed: {:?}",
-                        frame.width,
-                        start.elapsed() - prev
-                    );
-                    prev = start.elapsed();
-                    if !saved_first_frame {
-                        let image = RgbaImage::from_raw(frame.width, frame.height, frame.raw)
-                            .expect("failed to create image from frame");
-                        image
-                            .save("target/monitor_recorded.png")
-                            .expect("failed to save first frame");
-                        println!("saved first frame: target/monitor_recorded.png");
-                        saved_first_frame = true;
-                    }
-                }
-                _ => continue,
-            }
+    // Static desktops may deliver only one frame.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut count = 1;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match frames.recv_timeout(remaining) {
+            Ok(_) => count += 1,
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(error) => return Err(error.into()),
         }
-    });
+    }
+    Ok(count)
+}
 
-    println!("start");
-    video_recorder.start().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("stop");
-    video_recorder.stop().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("start");
-    video_recorder.start().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("stop");
-    video_recorder.stop().unwrap();
+fn main() -> Result<(), Box<dyn Error>> {
+    let monitor = Monitor::from_point(100, 100)?;
+    let (recorder, frames) = monitor.video_recorder()?;
+    for cycle in 1..=2 {
+        recorder.start()?;
+        let result = receive_frames(&frames, cycle == 1);
+        let stopped = recorder.stop();
+        let count = result?;
+        stopped?;
+        println!("recording {cycle}: received {count} frames");
+    }
+    Ok(())
 }

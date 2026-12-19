@@ -111,36 +111,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 -   屏幕录制
 
 ```rust
-use std::{thread, time::Duration};
+use std::time::Duration;
 use xcap::Monitor;
 
-fn main() {
-    let monitor = Monitor::from_point(100, 100).unwrap();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let monitor = Monitor::from_point(100, 100)?;
+    let (recorder, frames) = monitor.video_recorder()?;
 
-    let (video_recorder, sx) = monitor.video_recorder().unwrap();
-
-    thread::spawn(move || loop {
-        match sx.recv() {
-            Ok(frame) => {
-                println!("frame: {:?}", frame.width);
-            }
-            _ => continue,
-        }
-    });
-
-    println!("start");
-    video_recorder.start().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("stop");
-    video_recorder.stop().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("start");
-    video_recorder.start().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("stop");
-    video_recorder.stop().unwrap();
+    for _ in 0..2 {
+        recorder.start()?;
+        let received = frames.recv_timeout(Duration::from_secs(10));
+        recorder.stop()?;
+        let frame = received?;
+        println!("{} x {}", frame.width, frame.height);
+    }
+    Ok(())
 }
-
 ```
 
 -   带选项的屏幕录制（macOS / Windows）
@@ -252,7 +238,13 @@ fn main() {
 
 ```
 
-更多例子可以在 [examples](./examples) 目录中找到。录制示例可以这样运行：
+更多例子见 [examples](./examples)。在 Linux 和 macOS 上运行
+`bash scripts/run-examples.sh`，Windows 上运行 `.\scripts\run-examples.ps1`。
+两个脚本都会跳过当前平台不支持的示例。需要手动重启显卡驱动的两个 WGC 测试
+请在 Windows 上按 [窗口截图](examples/wgc_device_lost.rs) 和
+[屏幕录制](examples/wgc_device_lost_record.rs) 中的说明单独运行。
+
+录制示例可以这样运行：
 
 ```sh
 # 区域录制 + 帧率上限，首帧保存到 target/examples/monitor_record_region.png
@@ -270,6 +262,31 @@ cargo run --example monitor_record_options -- --help
 录屏可通过 `VideoRecorderOptions::default().dynamic_range(DynamicRange::Hdr)` 请求 HDR。Windows 的 HDR 录屏使用默认的 DXGI 后端，WGC 录制 SDR。请逐帧检查 `frame.hdr`。HDR 帧的像素在该字段中，`frame.raw` 为空。SDR 帧的 RGBA 字节在 `frame.raw` 中。
 
 **源码兼容性**。完整构造 `VideoRecorderOptions` 和 `Frame` 的结构体字面量时，需要分别补上 `dynamic_range` 和 `hdr`。也可以使用选项的构建方法，以及 `Frame::new` 或 `Frame::new_at` 构造 SDR 帧。只需读取部分字段时，解构模式可用 `..` 省略其余字段。
+
+### Linux 采集行为
+
+`capture_region` 使用相对显示器原点的坐标，单位与 `Monitor::width()` 和
+`height()` 一致。启用缩放时，返回图像的像素数可能更多。Wayland 的 Portal
+截图回退按整个桌面等比缩放换算坐标，截图宽高比与桌面不匹配时会返回错误。
+
+Wayland 显示器位置变更后，截图会跟随原来的输出设备。如果显示器断开或在桌面截图期间
+发生移动，请重新枚举显示器后重试。部分合成器无法提供主显示器信息。
+
+X11 缩放低于 100% 时，截图会覆盖区域触及的所有物理像素，相邻区域可能共用像素。
+Wayland 录屏时，每帧 RGBA 数据和跨缓冲区边界的临时拷贝各自上限为 160 MiB，
+可容纳 8192 × 4320 的视频帧。队列中的多帧合计可能超过此上限。
+
+X11 采集失败时，当前接收循环会收到断开错误。显示器恢复后可再次调用
+`start()` 并复用接收端。丢弃接收端会结束 Wayland 录屏会话。
+
+Wayland 录屏重启时会复用 Portal 授权并创建新的 PipeWire 流。
+重启会等待新流就绪并成功激活。超时后请求仍可能完成，可调用 `stop()` 取消。
+标记为空的视频缓冲区会生成不透明黑帧，损坏的缓冲区会被丢弃。
+遇到不支持的视频格式或连续三个无效缓冲区时，会话会结束。
+此时需要重新创建录屏器。
+
+在图形会话中运行 `cargo test --lib linux_recording_smoke -- --ignored`
+可验证停止和重启。在 Wayland 的 Portal 中请选择枚举到的第一台显示器。
 
 ## Linux 系统要求
 

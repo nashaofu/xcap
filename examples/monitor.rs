@@ -1,39 +1,35 @@
-use std::time::Instant;
-use xcap::Monitor;
+#[path = "support/display.rs"]
+mod display;
 
-fn main() {
+use display::show;
+use std::time::Instant;
+use xcap::{Monitor, XCapResult};
+
+fn main() -> XCapResult<()> {
     let start = Instant::now();
-    let monitors = Monitor::all().unwrap();
+    let monitors = Monitor::all()?;
     println!("Monitor::all() 运行耗时: {:?}", start.elapsed());
 
     for monitor in monitors {
         println!(
-            "Monitor:\n id: {}\n name: {}\n friendly_name: {:?}\n position: {:?}\n size: {:?}\n state:{:?}\n",
-            monitor.id().unwrap(),
-            monitor.name().unwrap(),
-            monitor.friendly_name().unwrap(),
-            (monitor.x().unwrap(), monitor.y().unwrap()),
-            (monitor.width().unwrap(), monitor.height().unwrap()),
-            (
-                monitor.rotation().unwrap(),
-                monitor.scale_factor().unwrap(),
-                monitor.frequency().unwrap(),
-                monitor.is_primary().unwrap(),
-                monitor.is_builtin().unwrap()
-            )
+            "Monitor:\n id: {}\n name: {}\n friendly_name: {}\n position: ({}, {})\n size: ({}, {})\n rotation: {}\n scale: {}\n frequency: {}\n primary: {}\n builtin: {}\n",
+            show(monitor.id()),
+            show(monitor.name()),
+            show(monitor.friendly_name()),
+            show(monitor.x()),
+            show(monitor.y()),
+            show(monitor.width()),
+            show(monitor.height()),
+            show(monitor.rotation()),
+            show(monitor.scale_factor()),
+            show(monitor.frequency()),
+            show(monitor.is_primary()),
+            show(monitor.is_builtin()),
         );
     }
 
-    let monitor = Monitor::from_point(100, 100).unwrap();
-
-    println!(
-        "Monitor::from_point(): {:?}",
-        monitor.friendly_name().unwrap()
-    );
-    println!(
-        "Monitor::from_point(100, 100) 运行耗时: {:?}",
-        start.elapsed()
-    );
-
+    let monitor = Monitor::from_point(100, 100).and_then(|m| m.friendly_name());
+    println!("Monitor::from_point(100, 100): {}", show(monitor));
     println!("运行耗时: {:?}", start.elapsed());
+    Ok(())
 }

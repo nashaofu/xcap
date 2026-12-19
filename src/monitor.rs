@@ -56,11 +56,11 @@ impl Monitor {
     pub fn y(&self) -> XCapResult<i32> {
         self.impl_monitor.y()
     }
-    /// The screen pixel width.
+    /// Screen width in monitor units, which can be logical units on Linux.
     pub fn width(&self) -> XCapResult<u32> {
         self.impl_monitor.width()
     }
-    /// The screen pixel height.
+    /// Screen height in monitor units, which can be logical units on Linux.
     pub fn height(&self) -> XCapResult<u32> {
         self.impl_monitor.height()
     }
@@ -88,11 +88,17 @@ impl Monitor {
 }
 
 impl Monitor {
-    /// Capture image of the monitor
+    /// Capture an image of the monitor.
+    ///
+    /// On Wayland, capture follows the selected output after layout changes.
+    /// If the output disappears, enumerate monitors again before retrying.
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
         self.impl_monitor.capture_image()
     }
 
+    /// Capture a rectangle relative to the monitor origin, in the same units
+    /// as [Self::width] and [Self::height]. Scaling can change the image size.
+    /// On Wayland the bounds are checked against the current output layout.
     pub fn capture_region(&self, x: u32, y: u32, width: u32, height: u32) -> XCapResult<RgbaImage> {
         self.impl_monitor.capture_region(x, y, width, height)
     }

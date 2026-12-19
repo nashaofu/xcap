@@ -28,7 +28,25 @@ use super::{
 #[derive(Debug, Clone)]
 pub(crate) struct ImplMonitor {
     output: Option<Output>,
-    wayland: Option<wayland_screencopy::MonitorInfo>,
+    pub(super) use_wayland: bool,
+    pub(super) wayland: Option<wayland_screencopy::MonitorInfo>,
+}
+
+// Use the same global edge for adjacent monitors, including negative origins.
+pub(super) fn logical_axis(origin: i16, pixels: u16, scale: f64) -> (i32, u32) {
+    let edge = |p: i32| {
+        let v = f64::from(p) / scale;
+        // Decimal DPI and division can round an exact edge just below an integer.
+        let nearest = v.round();
+        if (v - nearest).abs() <= 4.0 * f64::EPSILON * v.abs() {
+            nearest as i32
+        } else {
+            v.floor() as i32
+        }
+    };
+    let start = edge(i32::from(origin));
+    let end = edge(i32::from(origin) + i32::from(pixels));
+    (start, end.abs_diff(start))
 }
 
 // per https://gitlab.freedesktop.org/xorg/app/xrandr/-/blob/master/xrandr.c#L576
@@ -56,16 +74,10 @@ fn get_current_frequency(mode_infos: Vec<ModeInfo>, mode: Mode) -> f32 {
     }
 }
 
-fn get_scale_factor() -> XCapResult<f32> {
-    if wayland_detect() {
-        return Ok(1.0);
-    }
-
+fn get_scale_factor() -> XCapResult<f64> {
     let (conn, _) = get_xcb_connection_and_index()?;
 
     let screen_buf = get_current_screen_buf()?;
-
-    let xft_dpi_prefix = "Xft.dpi:\t";
 
     let get_property_cookie = conn.send_request(&GetProperty {
         delete: false,
@@ -73,23 +85,58 @@ fn get_scale_factor() -> XCapResult<f32> {
         property: ATOM_RESOURCE_MANAGER,
         r#type: ATOM_STRING,
         long_offset: 0,
-        long_length: 60,
+        long_length: 16384,
     });
 
     let get_property_reply = conn.wait_for_reply(get_property_cookie)?;
 
-    let resource_manager = String::from_utf8_lossy(get_property_reply.value()).into_owned();
+    let resources = String::from_utf8_lossy(get_property_reply.value());
+    xft_scale(&resources).ok_or_else(|| XCapError::new("Invalid or missing Xft.dpi"))
+}
 
-    let xft_dpi = resource_manager
-        .split('\n')
-        .find(|s| s.starts_with(xft_dpi_prefix))
-        .ok_or_else(|| XCapError::new("Xft.dpi parse failed"))?
-        .strip_prefix(xft_dpi_prefix)
-        .ok_or_else(|| XCapError::new("Xft.dpi parse failed"))?;
+fn xft_scale(resources: &str) -> Option<f64> {
+    let dpi = resources.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() != "Xft.dpi" {
+            return None;
+        }
+        value.trim().parse::<f64>().ok()
+    })?;
+    let scale = dpi / 96.0;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
 
-    let dpi = xft_dpi.parse::<f32>().map_err(XCapError::new)?;
+#[test]
+fn exact_fractional_dpi_edges_keep_their_logical_size() {
+    let scale = xft_scale("Xft.dpi: 153.6").unwrap();
+    for (pixels, logical) in [
+        (1920, 1200),
+        (1080, 675),
+        (2560, 1600),
+        (1440, 900),
+        (3840, 2400),
+        (2160, 1350),
+    ] {
+        assert_eq!(logical_axis(0, pixels, scale), (0, logical));
+        assert_eq!(
+            logical_axis(-(pixels as i16), pixels, scale),
+            (-(logical as i32), logical)
+        );
+    }
+    assert_eq!(
+        logical_axis(0, 2200, xft_scale("Xft.dpi: 110").unwrap()),
+        (0, 1920)
+    );
+    assert_eq!(logical_axis(0, 1919, scale), (0, 1199));
+    assert_eq!(logical_axis(0, 1920, 1.6000001), (0, 1199));
+}
 
-    Ok(dpi / 96.0)
+#[test]
+fn parses_xft_resources() {
+    assert_eq!(xft_scale("Xft.antialias: 1\nXft.dpi: 144\n"), Some(1.5));
+    assert_eq!(xft_scale("Xft.dpi:\t192"), Some(2.0));
+    assert_eq!(xft_scale("Xft.dpi: 0"), None);
+    assert_eq!(xft_scale("Xft.dpi: inf"), None);
 }
 
 fn get_rotation_frequency(mode_infos: Vec<ModeInfo>, output: &Output) -> XCapResult<(f32, f32)> {
@@ -184,9 +231,10 @@ fn is_builtin_edid(edid: &[u8]) -> bool {
 }
 
 impl ImplMonitor {
-    fn new(output: Output) -> ImplMonitor {
+    fn new(output: Output, use_wayland: bool) -> ImplMonitor {
         ImplMonitor {
             output: Some(output),
+            use_wayland,
             wayland: None,
         }
     }
@@ -197,21 +245,25 @@ impl ImplMonitor {
     }
 
     pub fn all() -> XCapResult<Vec<ImplMonitor>> {
-        if wayland_detect()
-            && let Ok(monitors) = wayland_screencopy::monitors()
-        {
+        let use_wayland = wayland_detect();
+        if use_wayland && let Ok(monitors) = wayland_screencopy::monitors() {
             return Ok(monitors
                 .into_iter()
                 .map(|info| Self {
                     output: None,
+                    use_wayland: true,
                     wayland: Some(info),
                 })
                 .collect());
         }
-        Self::xorg_monitors()
+        Self::randr_monitors(use_wayland)
     }
 
     pub(super) fn xorg_monitors() -> XCapResult<Vec<Self>> {
+        Self::randr_monitors(wayland_detect())
+    }
+
+    fn randr_monitors(use_wayland: bool) -> XCapResult<Vec<Self>> {
         let (conn, _) = get_xcb_connection_and_index()?;
 
         let screen_buf = get_current_screen_buf()?;
@@ -229,7 +281,7 @@ impl ImplMonitor {
 
         for monitor_info in monitor_info_iterator {
             for &output in monitor_info.outputs() {
-                impl_monitors.push(ImplMonitor::new(output));
+                impl_monitors.push(ImplMonitor::new(output, use_wayland));
             }
         }
 
@@ -237,7 +289,7 @@ impl ImplMonitor {
     }
 
     pub(super) fn into_session_monitor(self) -> XCapResult<Self> {
-        if !wayland_detect() {
+        if !self.use_wayland {
             return Ok(self);
         }
         let Ok(monitors) = wayland_screencopy::monitors() else {
@@ -254,6 +306,7 @@ impl ImplMonitor {
             })?;
         Ok(Self {
             output: None,
+            use_wayland: true,
             wayland: Some(info),
         })
     }
@@ -303,40 +356,32 @@ impl ImplMonitor {
         if let Some(info) = &self.wayland {
             return Ok(info.x);
         }
-        let x = get_monitor_info_buf(self.xorg_output()?)?.x();
-        let scale_factor = self.scale_factor()?;
-
-        Ok(((x as f32) / scale_factor) as i32)
+        let info = get_monitor_info_buf(self.xorg_output()?)?;
+        Ok(logical_axis(info.x(), info.width(), self.randr_scale()).0)
     }
 
     pub fn y(&self) -> XCapResult<i32> {
         if let Some(info) = &self.wayland {
             return Ok(info.y);
         }
-        let y = get_monitor_info_buf(self.xorg_output()?)?.y();
-        let scale_factor = self.scale_factor()?;
-
-        Ok(((y as f32) / scale_factor) as i32)
+        let info = get_monitor_info_buf(self.xorg_output()?)?;
+        Ok(logical_axis(info.y(), info.height(), self.randr_scale()).0)
     }
 
     pub fn width(&self) -> XCapResult<u32> {
         if let Some(info) = &self.wayland {
             return Ok(info.width);
         }
-        let width = get_monitor_info_buf(self.xorg_output()?)?.width();
-        let scale_factor = self.scale_factor()?;
-
-        Ok(((width as f32) / scale_factor) as u32)
+        let info = get_monitor_info_buf(self.xorg_output()?)?;
+        Ok(logical_axis(info.x(), info.width(), self.randr_scale()).1)
     }
 
     pub fn height(&self) -> XCapResult<u32> {
         if let Some(info) = &self.wayland {
             return Ok(info.height);
         }
-        let height = get_monitor_info_buf(self.xorg_output()?)?.height();
-        let scale_factor = self.scale_factor()?;
-
-        Ok(((height as f32) / scale_factor) as u32)
+        let info = get_monitor_info_buf(self.xorg_output()?)?;
+        Ok(logical_axis(info.y(), info.height(), self.randr_scale()).1)
     }
 
     pub fn rotation(&self) -> XCapResult<f32> {
@@ -354,9 +399,15 @@ impl ImplMonitor {
         if let Some(info) = &self.wayland {
             return Ok(info.scale);
         }
-        let scale_factor = get_scale_factor().unwrap_or(1.0);
+        Ok(self.randr_scale() as f32)
+    }
 
-        Ok(scale_factor)
+    pub(super) fn randr_scale(&self) -> f64 {
+        if self.use_wayland {
+            1.0
+        } else {
+            get_scale_factor().unwrap_or(1.0)
+        }
     }
 
     pub fn frequency(&self) -> XCapResult<f32> {
@@ -371,7 +422,7 @@ impl ImplMonitor {
 
     pub fn is_primary(&self) -> XCapResult<bool> {
         if let Some(info) = &self.wayland {
-            let monitors = Self::xorg_monitors().map_err(|_| XCapError::NotSupported)?;
+            let monitors = Self::randr_monitors(true).map_err(|_| XCapError::NotSupported)?;
             for monitor in monitors {
                 if !info.name.is_empty() && monitor.name()? == info.name {
                     return Ok(get_monitor_info_buf(monitor.xorg_output()?)?.primary());
@@ -399,30 +450,26 @@ impl ImplMonitor {
         Ok(is_builtin_edid(&edid))
     }
 
+    // Wayland handles retain their output identity, not a permanent desktop
+    // rectangle. Never substitute an XRandR output for a lost native output.
+    pub(super) fn current_wayland_bounds(&self) -> XCapResult<[i32; 4]> {
+        if let Some(target) = &self.wayland {
+            return target.bounds_in(&wayland_screencopy::monitors()?);
+        }
+        let info = get_monitor_info_buf(self.xorg_output()?)?;
+        Ok([
+            info.x().into(),
+            info.y().into(),
+            info.width().into(),
+            info.height().into(),
+        ])
+    }
+
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
         capture_monitor(self)
     }
 
     pub fn capture_region(&self, x: u32, y: u32, width: u32, height: u32) -> XCapResult<RgbaImage> {
-        // Validate region bounds
-        let monitor_x = self.x()?;
-        let monitor_y = self.y()?;
-        let monitor_width = self.width()?;
-        let monitor_height = self.height()?;
-
-        if width == 0
-            || height == 0
-            || width > monitor_width
-            || height > monitor_height
-            || x.checked_add(width)
-                .is_none_or(|right| right > monitor_width)
-            || y.checked_add(height)
-                .is_none_or(|bottom| bottom > monitor_height)
-        {
-            return Err(XCapError::InvalidCaptureRegion(format!(
-                "Region ({x}, {y}, {width}, {height}) is outside monitor bounds ({monitor_x}, {monitor_y}, {monitor_width}, {monitor_height})"
-            )));
-        }
         capture_region(self, x, y, width, height)
     }
 

@@ -223,6 +223,8 @@ impl VideoRecorderOptions {
 /// configured by the recorder. Use this type in annotations and signatures.
 #[derive(Debug)]
 pub struct FrameReceiver {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    pub(crate) shutdown: Option<crate::platform::ReceiverShutdown>,
     shared: Arc<FrameQueue>,
 }
 
@@ -424,11 +426,31 @@ impl DeliveryGate {
             Arc::new(Self {
                 shared: shared.clone(),
             }),
-            FrameReceiver { shared },
+            FrameReceiver {
+                shared,
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+                shutdown: None,
+            },
         )
     }
     pub fn start(&self) -> u64 {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.start_locked(&mut state)
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    pub fn start_if_connected(&self) -> Option<u64> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || !state.receiver_alive {
+            return None;
+        }
+        if state.running {
+            return Some(state.generation);
+        }
+        Some(self.start_locked(&mut state))
+    }
+
+    fn start_locked(&self, state: &mut FrameQueueState) -> u64 {
         state.generation = state.generation.wrapping_add(1);
         state.running = true;
         state.failed = false;
@@ -441,14 +463,26 @@ impl DeliveryGate {
         self.clear(&mut state);
     }
 
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    pub fn fail_running_generation(&self, generation: u64) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.running && !state.closed && state.generation == generation {
+            self.fail(&mut state);
+        }
+    }
+
     pub fn fail_generation(&self, generation: u64) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation == generation {
-            self.clear(&mut state);
-            state.failed = true;
-            state.failure_count = state.failure_count.wrapping_add(1);
-            self.shared.changed.notify_all();
+            self.fail(&mut state);
         }
+    }
+
+    fn fail(&self, state: &mut FrameQueueState) {
+        self.clear(state);
+        state.failed = true;
+        state.failure_count = state.failure_count.wrapping_add(1);
+        self.shared.changed.notify_all();
     }
 
     fn clear(&self, state: &mut FrameQueueState) {

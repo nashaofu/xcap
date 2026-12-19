@@ -111,36 +111,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 -   Screen Record
 
 ```rust
-use std::{thread, time::Duration};
+use std::time::Duration;
 use xcap::Monitor;
 
-fn main() {
-    let monitor = Monitor::from_point(100, 100).unwrap();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let monitor = Monitor::from_point(100, 100)?;
+    let (recorder, frames) = monitor.video_recorder()?;
 
-    let (video_recorder, sx) = monitor.video_recorder().unwrap();
-
-    thread::spawn(move || loop {
-        match sx.recv() {
-            Ok(frame) => {
-                println!("frame: {:?}", frame.width);
-            }
-            _ => continue,
-        }
-    });
-
-    println!("start");
-    video_recorder.start().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("stop");
-    video_recorder.stop().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("start");
-    video_recorder.start().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("stop");
-    video_recorder.stop().unwrap();
+    for _ in 0..2 {
+        recorder.start()?;
+        let received = frames.recv_timeout(Duration::from_secs(10));
+        recorder.stop()?;
+        let frame = received?;
+        println!("{} x {}", frame.width, frame.height);
+    }
+    Ok(())
 }
-
 ```
 
 -   Screen Record with Options (macOS / Windows)
@@ -298,7 +284,10 @@ commands in PowerShell to test the default DXGI backend and WGC respectively.
 
 Each run stores logs, screenshots and recordings in a new directory under
 `target/examples/`. The runner continues after failures and exits with a
-nonzero status if any example fails.
+nonzero status if any example fails. Both scripts skip unsupported platforms
+and the two interactive GPU reset tests. To run the latter manually on Windows,
+follow the instructions in [wgc_device_lost](examples/wgc_device_lost.rs)
+and [wgc_device_lost_record](examples/wgc_device_lost_record.rs).
 
 The recording examples can also be run individually:
 
@@ -323,6 +312,38 @@ On Wayland, X11 window-to-monitor lookup matches XRandR and native Wayland outpu
 by name when native outputs are available. Reporting a primary monitor also
 requires a matching XRandR output. If primary information is unavailable,
 `Monitor::is_primary()` returns `XCapError::NotSupported`.
+
+### Linux capture behavior
+
+Pass monitor-relative coordinates to `capture_region` in the same units as
+`Monitor::width()` and `height()`. On scaled displays, the image can contain
+more pixels. The Wayland screenshot portal fallback assumes a uniformly scaled
+desktop canvas and rejects incompatible aspect ratios.
+
+Wayland screenshots follow the selected output after a layout change.
+If it disconnects or moves during a desktop screenshot, enumerate the monitors
+again and retry. A compositor may not report which monitor is primary.
+
+At X11 scales below 100%, each requested region includes every physical pixel
+it touches. Adjacent regions can share a pixel. For Wayland recording, each
+decoded RGBA frame and each temporary copy of a wrapped PipeWire buffer is
+limited to 160 MiB. This accommodates 8192 × 4320 video. The limit applies
+per allocation, so queued frames can use more memory in total.
+
+X11 capture errors disconnect the current receive loop. After restoring the
+display, call `start()` again to reuse the receiver. Dropping the receiver
+ends the Wayland recording session.
+
+Restarting a Wayland recorder creates a new PipeWire stream within the same
+portal session. A restart waits for the stream to become ready and for
+activation to succeed. A timeout leaves the request pending and `stop()` can
+cancel it. Empty video buffers produce opaque black frames. Corrupted buffers
+are discarded. An unsupported format or three consecutive invalid buffers end
+the session. Create a new recorder to recover.
+
+Run `cargo test --lib linux_recording_smoke -- --ignored` in a graphical
+session to verify stop and restart. On Wayland select the first enumerated
+monitor in the portal.
 
 ## Linux System Requirements
 

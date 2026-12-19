@@ -1,4 +1,8 @@
-#![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports))]
+#[cfg(not(target_os = "windows"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("This example requires Windows.");
+    std::process::ExitCode::FAILURE
+}
 
 #[cfg(target_os = "windows")]
 fn main() {

@@ -1,10 +1,10 @@
 use image::RgbaImage;
 use xcb::{
-    Xid,
+    Connection, Xid, res,
     x::{
         ATOM_ATOM, ATOM_CARDINAL, ATOM_NONE, ATOM_STRING, ATOM_WM_CLASS, ATOM_WM_NAME, Atom,
-        Drawable, GetGeometry, GetProperty, GetPropertyReply, QueryPointer, TranslateCoordinates,
-        Window,
+        Drawable, GetGeometry, GetProperty, GetPropertyReply, QueryExtension, QueryPointer,
+        TranslateCoordinates, Window,
     },
 };
 
@@ -44,16 +44,62 @@ fn get_window_property(
     Ok(window_property_reply)
 }
 
+fn xres_window_pid(conn: &Connection, window: Window) -> XCapResult<Option<u32>> {
+    // XID zero is a wildcard in QueryClientIds, so never query it here.
+    if window.is_none() {
+        return Ok(None);
+    }
+
+    let extension = conn.wait_for_reply(conn.send_request(&QueryExtension {
+        name: b"X-Resource",
+    }))?;
+    if !extension.present() {
+        return Ok(None);
+    }
+
+    let version = conn.wait_for_reply(conn.send_request(&res::QueryVersion {
+        client_major: 1,
+        client_minor: 2,
+    }))?;
+    if (version.server_major(), version.server_minor()) < (1, 2) {
+        return Ok(None);
+    }
+
+    let reply = conn.wait_for_reply(conn.send_request(&res::QueryClientIds {
+        specs: &[res::ClientIdSpec {
+            client: window.resource_id(),
+            mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+        }],
+    }))?;
+    Ok(reply.ids().find_map(|id| {
+        if id.spec().mask.contains(res::ClientIdMask::LOCAL_CLIENT_PID)
+            && let [pid] = id.value()
+            && *pid > 0
+        {
+            return Some(*pid);
+        }
+        None
+    }))
+}
+
 pub fn get_window_pid(window: &Window) -> XCapResult<u32> {
+    let (conn, _) = get_xcb_connection_and_index()?;
+    match xres_window_pid(&conn, *window) {
+        Ok(Some(pid)) => return Ok(pid),
+        Ok(None) => {}
+        Err(error) => log::debug!("XRes PID lookup failed: {error}"),
+    }
+
     let wm_pid_atom = get_atom("_NET_WM_PID")?;
-
-    let reply = get_window_property(*window, wm_pid_atom, ATOM_CARDINAL, 0, 4)?;
-    let value = reply.value::<u32>();
-
-    value
-        .first()
-        .ok_or(XCapError::new("Get window pid failed"))
-        .copied()
+    let reply = get_window_property(*window, wm_pid_atom, ATOM_CARDINAL, 0, 1)?;
+    if reply.r#type() == ATOM_CARDINAL
+        && reply.format() == 32
+        && let Some(&pid) = reply.value::<u32>().first()
+        && pid > 0
+    {
+        return Ok(pid);
+    }
+    Err(XCapError::new("Get window pid failed"))
 }
 
 fn get_active_window_id() -> XCapResult<u32> {
@@ -330,4 +376,33 @@ impl ImplWindow {
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
         capture_window(self)
     }
+}
+
+#[test]
+#[ignore = "requires a local X server with X-Resource 1.2"]
+fn reads_server_pid_without_window_property() -> XCapResult<()> {
+    let (conn, screen_index) = get_xcb_connection_and_index()?;
+    let setup = conn.get_setup();
+    let screen = setup.roots().nth(screen_index as usize).unwrap();
+    let window = conn.generate_id();
+    conn.send_and_check_request(&xcb::x::CreateWindow {
+        depth: xcb::x::COPY_FROM_PARENT as u8,
+        wid: window,
+        parent: screen.root(),
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        border_width: 0,
+        class: xcb::x::WindowClass::InputOutput,
+        visual: screen.root_visual(),
+        value_list: &[],
+    })
+    .map_err(xcb::Error::from)?;
+
+    assert_eq!(
+        crate::Window::new(ImplWindow::new(window)).pid()?,
+        std::process::id()
+    );
+    Ok(())
 }
