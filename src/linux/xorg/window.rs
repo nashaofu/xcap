@@ -17,7 +17,7 @@ use super::{
 };
 
 #[derive(Debug, Clone)]
-pub(crate) struct ImplWindow {
+pub(crate) struct XorgWindow {
     window: Window,
 }
 
@@ -164,7 +164,7 @@ fn get_window_state(window: &Window) -> XCapResult<(bool, bool)> {
     ))
 }
 
-impl ImplWindow {
+impl XorgWindow {
     fn new(window: Window) -> Self {
         Self { window }
     }
@@ -261,7 +261,7 @@ impl ImplWindow {
                     let parent = query_tree_reply.parent();
                     if parent.resource_id() != 0 {
                         // Try to get title from parent window
-                        let parent_window = ImplWindow::new(parent);
+                        let parent_window = XorgWindow::new(parent);
                         return parent_window.title();
                     }
                 }
@@ -330,7 +330,7 @@ impl ImplWindow {
     }
 
     pub fn z(&self) -> XCapResult<i32> {
-        let impl_windows = ImplWindow::all()?;
+        let impl_windows = XorgWindow::all()?;
         let mut z = impl_windows.len() as i32;
         for impl_window in impl_windows {
             z -= 1;
@@ -399,7 +399,10 @@ fn reads_server_pid_without_window_property() -> XCapResult<()> {
     .map_err(xcb::Error::from)?;
 
     assert_eq!(
-        crate::Window::new(ImplWindow::new(window)).pid()?,
+        crate::Window::new(crate::platform::impl_window::ImplWindow::Xorg(
+            XorgWindow::new(window)
+        ))
+        .pid()?,
         std::process::id()
     );
     Ok(())

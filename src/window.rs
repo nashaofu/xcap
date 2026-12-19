@@ -14,7 +14,14 @@ impl Window {
 }
 
 impl Window {
-    /// List all windows, sorted by z coordinate.
+    /// List windows, sorted by z coordinate where the backend provides it.
+    ///
+    /// On Wayland, the compositor controls which windows it exposes. XCap
+    /// prefers ext-foreign-toplevel-list, then wlr-foreign-toplevel-management.
+    /// If neither is available, this lists XWayland windows via X11.
+    /// Native Wayland window properties are snapshots. Call this method again
+    /// to refresh them. Properties unavailable through the protocol, including
+    /// z order, return [`crate::XCapError::NotSupported`].
     ///
     /// On Windows, this includes eligible windows owned by the current process,
     /// including tool windows with no title.
@@ -24,7 +31,10 @@ impl Window {
 }
 
 impl Window {
-    /// The window id
+    /// The window ID.
+    ///
+    /// Native Wayland IDs are local to the process and stable while the
+    /// window and its enumeration session remain open.
     pub fn id(&self) -> XCapResult<u32> {
         self.impl_window.id()
     }
@@ -82,7 +92,7 @@ impl Window {
     pub fn is_maximized(&self) -> XCapResult<bool> {
         self.impl_window.is_maximized()
     }
-    /// The window is focused.
+    /// The window is focused. On Wayland, the wlr backend reports activation.
     pub fn is_focused(&self) -> XCapResult<bool> {
         self.impl_window.is_focused()
     }

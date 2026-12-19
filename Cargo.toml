@@ -126,7 +126,7 @@ rand = "0.10.5"
 rustix = { version = "1.1.6", features = ["event", "fs"] }
 url = "2.5.9"
 wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 xcb = { version = "1.7.1", features = ["randr", "res"] }
 

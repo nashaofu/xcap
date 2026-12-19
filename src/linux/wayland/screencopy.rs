@@ -18,7 +18,7 @@ use rustix::{
 };
 use scopeguard::defer;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
+    ConnectError, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{
         wl_buffer::WlBuffer,
         wl_callback::{self, WlCallback},
@@ -39,7 +39,10 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 
 use crate::{XCapError, XCapResult, platform::impl_monitor::ImplMonitor};
 
-use super::global_region;
+use super::{
+    global_region,
+    window::{WaylandWindow, WindowList},
+};
 
 fn wayland_error(error: impl ToString) -> XCapError {
     XCapError::WaylandError(error.to_string())
@@ -111,7 +114,8 @@ struct BufferInfo {
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
+    pub(super) windows: WindowList,
     outputs: Vec<Output>,
     output_manager: Option<ZxdgOutputManagerV1>,
     shm: Option<WlShm>,
@@ -126,6 +130,7 @@ struct State {
 struct Session {
     connection: Connection,
     queue: EventQueue<State>,
+    registry: WlRegistry,
     state: State,
     deadline: Instant,
 }
@@ -139,33 +144,71 @@ pub(super) fn has_inherited_socket() -> bool {
     session.is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
 }
 
-fn with_session<T>(f: impl FnOnce(&mut Session) -> XCapResult<T>) -> XCapResult<T> {
+fn inherited_session() -> XCapResult<std::sync::MutexGuard<'static, Option<Session>>> {
     let mut inherited = INHERITED.lock()?;
     if inherited.is_none() && std::env::var_os("WAYLAND_SOCKET").is_some() {
-        *inherited = Some(Session::new()?);
+        *inherited = Some(Session::new().map_err(wayland_error)?);
     }
-    if let Some(session) = inherited.as_mut() {
+    Ok(inherited)
+}
+
+fn with_session<T>(f: impl FnOnce(&mut Session) -> XCapResult<T>) -> XCapResult<T> {
+    if let Some(session) = inherited_session()?.as_mut() {
         return f(session);
     }
-    drop(inherited);
-    f(&mut Session::new()?)
+    f(&mut Session::new().map_err(wayland_error)?)
+}
+
+// Keep the normal window subscription alive across snapshots. The inherited
+// socket instead shares its existing session with monitor enumeration and capture.
+static WINDOW_SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+pub(crate) fn windows() -> XCapResult<Vec<WaylandWindow>> {
+    if let Some(session) = inherited_session()?.as_mut() {
+        return session.windows();
+    }
+
+    let mut retained = WINDOW_SESSION.lock()?;
+    if retained.is_none() {
+        *retained = Some(match Session::new() {
+            Ok(session) => session,
+            Err(ConnectError::NoCompositor) => return Err(XCapError::NotSupported),
+            Err(error) => return Err(wayland_error(error)),
+        });
+    }
+    let result = retained.as_mut().unwrap().windows();
+    if result.is_err() {
+        *retained = None;
+    }
+    result
 }
 
 impl Session {
-    fn new() -> XCapResult<Self> {
-        let connection = Connection::connect_to_env().map_err(wayland_error)?;
+    fn new() -> Result<Self, ConnectError> {
+        let connection = Connection::connect_to_env()?;
         let queue = connection.new_event_queue();
-        let session = Self {
+        let registry = connection.display().get_registry(&queue.handle(), ());
+        Ok(Self {
             connection,
             queue,
+            registry,
             state: State::default(),
             deadline: Instant::now() + Duration::from_secs(10),
-        };
-        session
-            .connection
-            .display()
-            .get_registry(&session.queue.handle(), ());
-        Ok(session)
+        })
+    }
+
+    fn windows(&mut self) -> XCapResult<Vec<WaylandWindow>> {
+        self.deadline = Instant::now() + Duration::from_secs(10);
+        self.state.failure = None;
+        self.sync()?;
+        while self
+            .state
+            .windows
+            .subscribe(&self.registry, &self.queue.handle())
+        {
+            self.sync()?;
+        }
+        self.state.windows.snapshot()
     }
 
     fn refresh(&mut self) -> XCapResult<()> {
@@ -715,9 +758,10 @@ impl Dispatch<WlRegistry, ()> for State {
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy = Some(registry.bind(name, version.min(2), qh, ()));
                 }
-                _ => {}
+                _ => state.windows.global(&interface, name),
             },
             wl_registry::Event::GlobalRemove { name } => {
+                state.windows.remove_global(name);
                 if let Some(index) = state.outputs.iter().position(|o| o.global_name == name) {
                     let output = state.outputs.remove(index);
                     if let Some(xdg) = output.xdg {

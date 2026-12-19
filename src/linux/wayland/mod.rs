@@ -6,6 +6,7 @@ use std::{
 pub(super) mod capture;
 pub(super) mod screencopy;
 pub(super) mod video_recorder;
+pub(super) mod window;
 
 use crate::{XCapError, XCapResult};
 

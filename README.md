@@ -308,6 +308,13 @@ To request HDR recording, set `VideoRecorderOptions::default().dynamic_range(Dyn
 
 **Source compatibility.** Complete struct literals for `VideoRecorderOptions` and `Frame` now require `dynamic_range` and `hdr`, respectively. Use the options builder and `Frame::new` or `Frame::new_at` for SDR frames, or add the new fields to existing literals. Use `..` in destructuring patterns when you only need selected fields.
 
+On Wayland, window enumeration uses the compositor's `ext_foreign_toplevel_list_v1`
+or `zwlr_foreign_toplevel_manager_v1` protocol when available. Native window
+properties are snapshots. Unsupported properties return `XCapError::NotSupported`,
+including geometry, PID, stacking order and window screenshots. The wlr
+protocol also reports activation, minimization and maximization. When neither
+protocol is available, enumeration uses the XWayland window list.
+
 On Wayland, X11 window-to-monitor lookup matches XRandR and native Wayland outputs
 by name when native outputs are available. Reporting a primary monitor also
 requires a matching XRandR output. If primary information is unavailable,
