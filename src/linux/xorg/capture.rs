@@ -6,6 +6,11 @@ use xcb::{
 
 use crate::error::{XCapError, XCapResult};
 
+use super::{
+    connection::get_current_screen_buf,
+    monitor::{XorgMonitor, logical_axis},
+};
+
 fn get_pixel8_rgba(bytes: &[u8], index: usize, _: ImageOrder) -> (u8, u8, u8, u8) {
     let pixel = bytes[index];
     let r = (pixel >> 6) as f32 / 3.0 * 255.0;
@@ -129,4 +134,115 @@ pub(super) fn capture_on(
 
     RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| XCapError::new("RgbaImage::from_raw failed"))
+}
+
+// Map shared edges identically and include any remainder at the monitor boundary.
+fn physical_axis(
+    start: u32,
+    length: u32,
+    origin: i16,
+    pixels: u16,
+    scale: f64,
+) -> XCapResult<(i32, u32)> {
+    let logical = logical_axis(origin, pixels, scale).1;
+    let invalid = || XCapError::InvalidCaptureRegion("Invalid X11 region after scaling".into());
+    let end = start
+        .checked_add(length)
+        .filter(|&v| v <= logical)
+        .ok_or_else(invalid)?;
+    if logical == 0 || length == 0 {
+        return Err(invalid());
+    }
+    // Below 100% adjacent logical units can share a physical pixel. Cover
+    // every intersected pixel, including a fractional first or last one.
+    if logical > u32::from(pixels) {
+        let pixels = u64::from(pixels);
+        let logical = u64::from(logical);
+        let left = u64::from(start) * pixels / logical;
+        let right = (u64::from(end) * pixels).div_ceil(logical);
+        return Ok((left as i32, (right - left) as u32));
+    }
+    // Map both endpoints against the actual extent. The logical width may
+    // differ by one between adjacent monitors with identical pixel widths.
+    let edge = |v: u32| {
+        ((u64::from(v) * u64::from(pixels) + u64::from(logical) / 2) / u64::from(logical)) as u32
+    };
+    let left = edge(start);
+    let right = edge(end);
+    if right <= left || right > u32::from(pixels) {
+        return Err(invalid());
+    }
+    Ok((left as i32, right - left))
+}
+
+#[test]
+fn scales_shared_edges_and_full_extent() {
+    assert_eq!(physical_axis(0, 1200, 0, 1920, 1.6).unwrap(), (0, 1920));
+    assert_eq!(physical_axis(0, 1920, 0, 3840, 2.0).unwrap(), (0, 3840));
+    assert_eq!(physical_axis(1, 2, 0, 10, 1.5).unwrap(), (2, 3));
+    assert_eq!(physical_axis(3, 3, 0, 10, 1.5).unwrap(), (5, 5));
+    assert!(physical_axis(3, 4, 0, 10, 1.5).is_err());
+    assert!(physical_axis(u32::MAX, 2, 0, 10, 1.5).is_err());
+}
+
+#[test]
+fn fractional_monitors_share_edges_and_capture_all_pixels() {
+    let mut previous_end = None;
+    for origin in [-1366, 0, 1366, 2732] {
+        let (left, width) = logical_axis(origin, 1366, 1.5);
+        if let Some(end) = previous_end {
+            assert_eq!(left, end);
+        }
+        previous_end = Some(left + width as i32);
+        assert_eq!(
+            physical_axis(0, width, origin, 1366, 1.5).unwrap(),
+            (0, 1366)
+        );
+        let (start, len) = physical_axis(width - 1, 1, origin, 1366, 1.5).unwrap();
+        assert_eq!(start as u32 + len, 1366);
+        assert!(physical_axis(width, 1, origin, 1366, 1.5).is_err());
+    }
+}
+
+#[test]
+fn sub_unity_scale_covers_every_logical_unit() {
+    for scale in [0.75, 0.9375] {
+        for origin in [-1920, 0, 1920] {
+            let logical = logical_axis(origin, 1920, scale).1;
+            for x in 0..logical {
+                let (left, width) = physical_axis(x, 1, origin, 1920, scale).unwrap();
+                assert!(width > 0 && left >= 0 && left as u32 + width <= 1920);
+            }
+            assert_eq!(
+                physical_axis(0, logical, origin, 1920, scale).unwrap(),
+                (0, 1920)
+            );
+            assert!(physical_axis(logical, 1, origin, 1920, scale).is_err());
+            assert!(physical_axis(0, 0, origin, 1920, scale).is_err());
+        }
+    }
+    assert_eq!(physical_axis(2, 1, 0, 1920, 0.75).unwrap(), (1, 2));
+}
+
+pub(crate) fn capture_monitor(
+    monitor: &XorgMonitor,
+    region: Option<[u32; 4]>,
+) -> XCapResult<RgbaImage> {
+    let info = monitor.info()?;
+    let screen = get_current_screen_buf()?;
+    let (x, y, width, height) = if let Some([x, y, width, height]) = region {
+        let scale = XorgMonitor::scale();
+        let (x, width) = physical_axis(x, width, info.x(), info.width(), scale)?;
+        let (y, height) = physical_axis(y, height, info.y(), info.height(), scale)?;
+        (x, y, width, height)
+    } else {
+        (0, 0, info.width().into(), info.height().into())
+    };
+    xorg_capture(
+        screen.root(),
+        i32::from(info.x()) + x,
+        i32::from(info.y()) + y,
+        width,
+        height,
+    )
 }

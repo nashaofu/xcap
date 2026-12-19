@@ -37,8 +37,9 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-use super::{capture::global_region, impl_monitor::ImplMonitor};
-use crate::{XCapError, XCapResult};
+use crate::{XCapError, XCapResult, platform::impl_monitor::ImplMonitor};
+
+use super::global_region;
 
 fn wayland_error(error: impl ToString) -> XCapError {
     XCapError::WaylandError(error.to_string())
@@ -324,7 +325,7 @@ impl Session {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct MonitorInfo {
+pub(crate) struct MonitorInfo {
     pub id: u32,
     pub name: String,
     pub x: i32,
@@ -337,11 +338,15 @@ pub(super) struct MonitorInfo {
 }
 
 impl MonitorInfo {
+    pub(crate) fn current_bounds(&self) -> XCapResult<[i32; 4]> {
+        self.bounds_in(&monitors()?)
+    }
+
     fn matches_output(&self, id: u32, name: &str) -> bool {
         self.id == id && (self.name.is_empty() || self.name == name)
     }
 
-    pub(super) fn bounds_in(&self, outputs: &[Self]) -> XCapResult<[i32; 4]> {
+    fn bounds_in(&self, outputs: &[Self]) -> XCapResult<[i32; 4]> {
         let current = outputs
             .iter()
             .find(|info| self.matches_output(info.id, &info.name))
@@ -388,7 +393,7 @@ fn follows_output_identity_across_layout_changes() {
     assert!(a.bounds_in(&[MonitorInfo { id: 3, ..b }]).is_err());
 }
 
-pub(super) fn monitors() -> XCapResult<Vec<MonitorInfo>> {
+pub(crate) fn monitors() -> XCapResult<Vec<MonitorInfo>> {
     with_session(|session| {
         session.refresh()?;
         Ok(session
@@ -420,10 +425,13 @@ pub(super) fn monitors() -> XCapResult<Vec<MonitorInfo>> {
 }
 
 /// Resolve monitor-relative coordinates against the same outputs used for capture.
-pub(super) fn capture(monitor: &ImplMonitor, local: Option<[u32; 4]>) -> XCapResult<RgbaImage> {
+pub(crate) fn capture(monitor: &ImplMonitor, local: Option<[u32; 4]>) -> XCapResult<RgbaImage> {
     with_session(|session| {
         session.refresh()?;
-        let target = monitor.wayland.as_ref();
+        let target = match monitor {
+            ImplMonitor::Wayland(info) => Some(info),
+            _ => None,
+        };
         let bounds = if let Some(target) = target {
             let output = session
                 .state
@@ -1039,10 +1047,10 @@ fn inherited_socket_survives_detection_and_repeated_access() {
         process::{Command, Stdio},
     };
     if std::env::var_os("XCAP_TEST_INHERITED_SOCKET").is_some() {
-        assert!(super::utils::wayland_detect());
+        assert!(crate::platform::wayland::is_session());
         assert_eq!(std::env::var("WAYLAND_SOCKET").unwrap(), "0");
         let first = with_session(|session| Ok(session.connection.clone())).unwrap();
-        assert!(super::utils::wayland_detect());
+        assert!(crate::platform::wayland::is_session());
         with_session(|session| {
             assert_eq!(first, session.connection);
             Ok(())

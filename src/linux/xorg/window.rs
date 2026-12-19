@@ -8,17 +8,17 @@ use xcb::{
     },
 };
 
-use crate::error::{XCapError, XCapResult};
+use crate::{XCapError, XCapResult, platform::impl_monitor::ImplMonitor};
 
 use super::{
-    capture::capture_window,
-    impl_monitor::ImplMonitor,
-    utils::{get_atom, get_monitor_info_buf, get_xcb_connection_and_index},
+    capture::xorg_capture,
+    connection::{get_atom, get_xcb_connection_and_index},
+    monitor::XorgMonitor,
 };
 
 #[derive(Debug, Clone)]
 pub(crate) struct ImplWindow {
-    pub window: Window,
+    window: Window,
 }
 
 fn get_window_property(
@@ -165,11 +165,11 @@ fn get_window_state(window: &Window) -> XCapResult<(bool, bool)> {
 }
 
 impl ImplWindow {
-    fn new(window: Window) -> ImplWindow {
-        ImplWindow { window }
+    fn new(window: Window) -> Self {
+        Self { window }
     }
 
-    pub fn all() -> XCapResult<Vec<ImplWindow>> {
+    pub fn all() -> XCapResult<Vec<Self>> {
         let (conn, _) = get_xcb_connection_and_index()?;
 
         let setup = conn.get_setup();
@@ -200,7 +200,7 @@ impl ImplWindow {
                     };
 
                 for &window in list_window_reply.value::<Window>() {
-                    impl_windows.push(ImplWindow::new(window));
+                    impl_windows.push(Self::new(window));
                 }
             }
         }
@@ -210,9 +210,7 @@ impl ImplWindow {
 
         Ok(impl_windows)
     }
-}
 
-impl ImplWindow {
     pub fn id(&self) -> XCapResult<u32> {
         Ok(self.window.resource_id())
     }
@@ -276,7 +274,7 @@ impl ImplWindow {
     }
 
     pub fn current_monitor(&self) -> XCapResult<ImplMonitor> {
-        let impl_monitors = ImplMonitor::xorg_monitors()?;
+        let impl_monitors = XorgMonitor::all()?;
         let mut find_result = impl_monitors
             .first()
             .ok_or(XCapError::new("Get screen info failed"))?
@@ -293,7 +291,7 @@ impl ImplWindow {
         let mut max_area = 0;
         // window与哪一个monitor交集最大就属于那个monitor
         for impl_monitor in impl_monitors {
-            let monitor_info = get_monitor_info_buf(impl_monitor.xorg_output()?)?;
+            let monitor_info = impl_monitor.info()?;
             let monitor_x = i64::from(monitor_info.x());
             let monitor_y = i64::from(monitor_info.y());
             let monitor_width = i64::from(monitor_info.width());
@@ -316,7 +314,7 @@ impl ImplWindow {
             }
         }
 
-        find_result.into_session_monitor()
+        ImplMonitor::from_xorg_monitor(find_result)
     }
 
     pub fn x(&self) -> XCapResult<i32> {
@@ -374,7 +372,7 @@ impl ImplWindow {
     }
 
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
-        capture_window(self)
+        xorg_capture(self.window, 0, 0, self.width()?, self.height()?)
     }
 }
 

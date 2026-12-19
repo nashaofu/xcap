@@ -31,7 +31,7 @@ use pipewire::{
     stream::{StreamFlags, StreamListener, StreamRc, StreamState},
 };
 
-use super::impl_monitor::ImplMonitor;
+use crate::platform::impl_monitor::ImplMonitor;
 use crate::{
     FrameReceiver, XCapError, XCapResult,
     video_recorder::{DeliveryGate, Frame},

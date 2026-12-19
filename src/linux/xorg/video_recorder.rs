@@ -3,9 +3,9 @@ use std::{sync::Arc, thread, time::Duration};
 use xcb::{Connection, randr::Output, x::Window};
 
 use super::{
-    impl_monitor::ImplMonitor,
-    utils::{get_xcb_connection_and_index, monitor_info},
-    xorg_capture::capture_on,
+    capture::capture_on,
+    connection::{get_xcb_connection_and_index, monitor_info},
+    monitor::XorgMonitor,
 };
 use crate::{
     FrameReceiver, XCapError, XCapResult,
@@ -58,8 +58,8 @@ impl Drop for Recorder {
 pub struct XorgVideoRecorder(Arc<Recorder>);
 
 impl XorgVideoRecorder {
-    pub fn new(monitor: ImplMonitor) -> XCapResult<(Self, FrameReceiver)> {
-        let output = monitor.xorg_output()?;
+    pub(crate) fn new(monitor: XorgMonitor) -> XCapResult<(Self, FrameReceiver)> {
+        let output = monitor.output;
         let mut capture: Option<Capture> = None;
         Self::spawn(move || {
             let session = match capture.take() {

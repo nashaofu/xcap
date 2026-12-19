@@ -19,12 +19,7 @@ impl Window {
     /// On Windows, this includes eligible windows owned by the current process,
     /// including tool windows with no title.
     pub fn all() -> XCapResult<Vec<Window>> {
-        let windows = ImplWindow::all()?
-            .iter()
-            .map(|impl_window| Window::new(impl_window.clone()))
-            .collect();
-
-        Ok(windows)
+        Ok(ImplWindow::all()?.into_iter().map(Self::new).collect())
     }
 }
 

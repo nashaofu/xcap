@@ -1,17 +1,20 @@
-use std::{env::temp_dir, fs, sync::Mutex};
+use std::{env::temp_dir, fs, path::PathBuf, sync::Mutex};
 
 use ashpd::{
     desktop::screenshot::Screenshot,
     zbus::{self, Connection},
 };
 use image::RgbaImage;
+use percent_encoding::percent_decode_str;
 use scopeguard::defer;
+use url::Url;
 
-use super::{capture::global_region, impl_monitor::ImplMonitor, wayland_screencopy};
 use crate::{
     error::{XCapError, XCapResult},
-    platform::utils::safe_uri_to_path,
+    platform::impl_monitor::ImplMonitor,
 };
+
+use super::{global_region, screencopy};
 
 async fn org_gnome_shell_screenshot(
     conn: &Connection,
@@ -139,11 +142,11 @@ fn portal_maps_negative_origins_and_scaled_edges() {
 
 static DBUS_LOCK: Mutex<()> = Mutex::new(());
 
-pub(super) fn wayland_capture(
+pub(crate) fn wayland_capture(
     monitor: &ImplMonitor,
     region: Option<[u32; 4]>,
 ) -> XCapResult<RgbaImage> {
-    match wayland_screencopy::capture(monitor, region) {
+    match screencopy::capture(monitor, region) {
         Ok(image) => return Ok(image),
         Err(error @ XCapError::InvalidCaptureRegion(_)) => return Err(error),
         Err(error) => log::debug!("Wayland screencopy failed: {error}"),
@@ -194,4 +197,22 @@ fn screnshot_multithreaded() {
     handles
         .into_iter()
         .for_each(|handle| handle.join().unwrap());
+}
+
+/// uri 转换为 path
+fn safe_uri_to_path(uri: &str) -> XCapResult<PathBuf> {
+    let url = Url::parse(uri)?;
+
+    if url.scheme() != "file" || url.host_str().is_some_and(|host| host != "localhost") {
+        return Err(XCapError::new("Uri scheme is not file"));
+    }
+
+    // 获取已解码的路径
+    let decoded_path = percent_decode_str(url.path())
+        .decode_utf8_lossy()
+        .to_string();
+
+    let path = PathBuf::from(&decoded_path);
+
+    Ok(path)
 }
