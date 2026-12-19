@@ -5,16 +5,12 @@ use windows::{
     Foundation::TypedEventHandler,
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
-        DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+        DirectX::DirectXPixelFormat,
     },
     Win32::{
-        Graphics::Gdi::HMONITOR,
-        System::WinRT::{
-            Direct3D11::CreateDirect3D11DeviceFromDXGIDevice,
-            Graphics::Capture::IGraphicsCaptureItemInterop,
-        },
+        Graphics::Gdi::HMONITOR, System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop,
     },
-    core::{Error as WindowsError, IInspectable, Interface, factory},
+    core::{Error as WindowsError, IInspectable, factory},
 };
 
 use crate::{
@@ -22,10 +18,11 @@ use crate::{
     video_recorder::{CaptureRegion, DeliveryGate, FrameBufferPool, VideoRecorderOptions},
 };
 
-use super::wgc::{IDXGIDEVICE, get_next_frame};
+use super::wgc::{WgcDevice, get_next_frame, release_if_removed, with_wgc_device};
 
 #[derive(Debug)]
 struct WgcRuntime {
+    device: WgcDevice,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     session_closed: bool,
@@ -69,6 +66,10 @@ pub(crate) struct ImplVideoRecorder {
 
 impl ImplVideoRecorder {
     fn create_runtime(&self, generation: u64) -> XCapResult<WgcRuntime> {
+        with_wgc_device(|device| self.create_runtime_on(generation, device))
+    }
+
+    fn create_runtime_on(&self, generation: u64, device: &WgcDevice) -> XCapResult<WgcRuntime> {
         let item_size = self.item.Size()?;
         let (x, y, width, height) = match self.region {
             Some(region) => {
@@ -87,13 +88,10 @@ impl ImplVideoRecorder {
             height,
         };
 
-        let device = {
-            let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&*IDXGIDEVICE)? };
-            inspectable.cast::<IDirect3DDevice>()?
-        };
+        let direct3d_device = device.direct3d_device()?;
 
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &device,
+            &direct3d_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,
             item_size,
@@ -102,16 +100,18 @@ impl ImplVideoRecorder {
         let gate = self.gate.clone();
         let buffer_pool = self.buffer_pool.clone();
         let created = self.created;
+        let callback_device = device.clone();
 
         frame_pool.FrameArrived(
             &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                 move |frame_pool, _| {
                     let now = created.elapsed();
-                    let mut frame = get_next_frame(frame_pool, region, buffer_pool.as_ref())
-                        .map_err(|error| {
-                            log::error!("wgc get_next_frame failed: {error}");
-                            WindowsError::empty()
-                        })?;
+                    let mut frame =
+                        get_next_frame(frame_pool, &callback_device, region, buffer_pool.as_ref())
+                            .map_err(|error| {
+                                log::error!("wgc get_next_frame failed: {error}");
+                                WindowsError::empty()
+                            })?;
                     frame.timestamp = now;
 
                     gate.deliver(generation, frame);
@@ -148,6 +148,7 @@ impl ImplVideoRecorder {
         }
 
         Ok(WgcRuntime {
+            device: device.clone(),
             frame_pool,
             session,
             session_closed: false,
@@ -187,12 +188,21 @@ impl ImplVideoRecorder {
 
     pub fn start(&self) -> XCapResult<()> {
         let mut runtime = self.runtime.lock()?;
-        if runtime.is_some() {
-            return if self.gate.is_running() {
-                Ok(())
-            } else {
-                Err(crate::XCapError::new("WGC cleanup is pending; retry stop"))
-            };
+        if let Some(current) = runtime.as_mut() {
+            if !current.device.is_removed() {
+                return if self.gate.is_running() {
+                    Ok(())
+                } else {
+                    Err(crate::XCapError::new("WGC cleanup is pending; retry stop"))
+                };
+            }
+            // A removed device stops frame callbacks; rebuild on a new device.
+            // Its session can't deliver frames, so drop it even if Close fails.
+            self.gate.stop();
+            if let Err(error) = current.close() {
+                log::warn!("Failed to close WgcRuntime on a removed device: {error}");
+            }
+            *runtime = None;
         }
 
         let generation = self.gate.start();
@@ -206,12 +216,14 @@ impl ImplVideoRecorder {
         *runtime = Some(new_runtime);
         if let Err(error) = runtime.as_ref().unwrap().session.StartCapture() {
             self.gate.stop();
+            let mut error = error.into();
             if let Some(current) = runtime.as_mut() {
+                error = release_if_removed(&current.device, error);
                 if current.close().is_ok() {
                     *runtime = None;
                 }
             }
-            return Err(error.into());
+            return Err(error);
         }
 
         Ok(())

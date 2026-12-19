@@ -21,7 +21,7 @@ use windows::{
         Graphics::{
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_TEXTURE2D_DESC, ID3D11Device,
-                ID3D11DeviceContext, ID3D11Texture2D,
+                ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
             },
             Dxgi::IDXGIDevice,
             Gdi::HMONITOR,
@@ -41,21 +41,103 @@ use crate::{
 
 use super::utils::{create_d3d_device, texture_to_frame};
 
-pub(super) static ID3D11DEVICE: LazyLock<ID3D11Device> = LazyLock::new(|| {
-    create_d3d_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT, None)
-        .expect("Failed to create D3D11 device")
-});
+/// The D3D11 device shared by WGC captures.
+///
+/// Windows can remove a device at any time (driver reset or update, adapter
+/// change). A removed device never recovers, so it is cached only until it is
+/// found removed; the next capture then creates a new one.
+///
+/// Frame pool callbacks run on worker threads and share the immediate context,
+/// so the device is created with multithread protection.
+#[derive(Clone, Debug)]
+pub(super) struct WgcDevice {
+    d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    dxgi_device: IDXGIDevice,
+}
 
-pub(super) static ID3D11DEVICE_CONTEXT: LazyLock<ID3D11DeviceContext> = LazyLock::new(|| unsafe {
-    ID3D11DEVICE
-        .GetImmediateContext()
-        .expect("Failed to get D3D11 device context")
-});
-pub(super) static IDXGIDEVICE: LazyLock<IDXGIDevice> = LazyLock::new(|| {
-    ID3D11DEVICE
-        .cast::<IDXGIDevice>()
-        .expect("Failed to cast D3D11 device to DXGI device")
-});
+static WGC_DEVICE: Mutex<Option<WgcDevice>> = Mutex::new(None);
+
+impl WgcDevice {
+    fn create() -> XCapResult<Self> {
+        let d3d_device = create_d3d_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT, None)?;
+        // Returns the previous setting, which a new device doesn't need.
+        let _ = unsafe {
+            d3d_device
+                .cast::<ID3D11Multithread>()?
+                .SetMultithreadProtected(true)
+        };
+        let d3d_context = unsafe { d3d_device.GetImmediateContext()? };
+        let dxgi_device = d3d_device.cast::<IDXGIDevice>()?;
+        Ok(Self {
+            d3d_device,
+            d3d_context,
+            dxgi_device,
+        })
+    }
+
+    pub(super) fn direct3d_device(&self) -> XCapResult<IDirect3DDevice> {
+        let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&self.dxgi_device)? };
+        Ok(inspectable.cast::<IDirect3DDevice>()?)
+    }
+
+    /// Reports whether Windows has removed the device.
+    ///
+    /// An idle device may not notice a driver reset yet, so this flushes the
+    /// immediate context before it reads the removal reason.
+    pub(super) fn is_removed(&self) -> bool {
+        unsafe {
+            self.d3d_context.Flush();
+            self.d3d_device.GetDeviceRemovedReason().is_err()
+        }
+    }
+}
+
+/// Runs `capture` on the shared device, creating it if needed.
+///
+/// A cached device that Windows has removed is replaced before `capture`
+/// runs. If `capture` fails and Windows has removed the device, the device is
+/// dropped and the error carries the HRESULT from `GetDeviceRemovedReason`.
+pub(super) fn with_wgc_device<T>(
+    capture: impl FnOnce(&WgcDevice) -> XCapResult<T>,
+) -> XCapResult<T> {
+    let device = {
+        let mut cached = WGC_DEVICE.lock()?;
+        match cached.as_ref() {
+            Some(device) if !device.is_removed() => device.clone(),
+            previous => {
+                if previous.is_some() {
+                    log::warn!("D3D11 device removed; creating a new one");
+                }
+                cached.insert(WgcDevice::create()?).clone()
+            }
+        }
+    };
+    capture(&device).map_err(|error| release_if_removed(&device, error))
+}
+
+/// Drops `device` from the cache if Windows has removed it.
+///
+/// Returns `error` unchanged while the device is usable. Otherwise the
+/// returned error carries the HRESULT from `GetDeviceRemovedReason`.
+pub(super) fn release_if_removed(device: &WgcDevice, error: XCapError) -> XCapError {
+    let Err(reason) = (unsafe { device.d3d_device.GetDeviceRemovedReason() }) else {
+        return error;
+    };
+    // Another thread may already have replaced the removed device.
+    if let Ok(mut cached) = WGC_DEVICE.lock()
+        && cached
+            .as_ref()
+            .is_some_and(|cached| cached.d3d_device == device.d3d_device)
+    {
+        *cached = None;
+    }
+    log::warn!("D3D11 device removed ({reason}); recreating it on the next capture");
+    XCapError::WindowsCoreError(windows::core::Error::new(
+        reason.code(),
+        format!("D3D11 device removed: {error}"),
+    ))
+}
 
 pub(super) static MONITOR_GRAPHICS_CAPTURE_ITEM: LazyLock<
     Mutex<HashMap<usize, GraphicsCaptureItem>>,
@@ -73,10 +155,11 @@ enum FrameRead {
 
 pub(super) fn get_next_frame(
     frame_pool: Ref<'_, Direct3D11CaptureFramePool>,
+    device: &WgcDevice,
     region: CaptureRegion,
     pool: Option<&crate::FrameBufferPool>,
 ) -> XCapResult<Frame> {
-    match read_frame(frame_pool, Some(region), pool)? {
+    match read_frame(frame_pool, device, Some(region), pool)? {
         FrameRead::Pending => Err(XCapError::new("WGC frame is not available yet")),
         FrameRead::Complete(frame) => Ok(frame),
         FrameRead::Resize(_) => Err(XCapError::new("WGC recording frame exceeds the texture")),
@@ -85,6 +168,7 @@ pub(super) fn get_next_frame(
 
 fn read_frame(
     frame_pool: Ref<'_, Direct3D11CaptureFramePool>,
+    device: &WgcDevice,
     region: Option<CaptureRegion>,
     pool: Option<&crate::FrameBufferPool>,
 ) -> XCapResult<FrameRead> {
@@ -145,8 +229,8 @@ fn read_frame(
     };
 
     texture_to_frame(
-        &ID3D11DEVICE,
-        &ID3D11DEVICE_CONTEXT,
+        &device.d3d_device,
+        &device.d3d_context,
         &source_texture,
         x,
         y,
@@ -158,25 +242,32 @@ fn read_frame(
 }
 
 fn wgc_capture(item: &GraphicsCaptureItem, region: Option<CaptureRegion>) -> XCapResult<RgbaImage> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut size = item.Size()?;
-    let device = {
-        let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&*IDXGIDEVICE)? };
-        inspectable.cast::<IDirect3DDevice>()?
-    };
+    with_wgc_device(|device| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut size = item.Size()?;
+        let direct3d_device = device.direct3d_device()?;
 
-    let mut last_read_error = None;
-    while Instant::now() < deadline {
-        match capture_once(item, &device, size, region, deadline, &mut last_read_error)? {
-            FrameRead::Complete(frame) => {
-                return RgbaImage::from_raw(frame.width, frame.height, frame.raw)
-                    .ok_or(XCapError::new("RgbaImage::from_raw failed"));
+        let mut last_read_error = None;
+        while Instant::now() < deadline {
+            match capture_once(
+                item,
+                device,
+                &direct3d_device,
+                size,
+                region,
+                deadline,
+                &mut last_read_error,
+            )? {
+                FrameRead::Complete(frame) => {
+                    return RgbaImage::from_raw(frame.width, frame.height, frame.raw)
+                        .ok_or(XCapError::new("RgbaImage::from_raw failed"));
+                }
+                FrameRead::Resize(content_size) => size = content_size,
+                FrameRead::Pending => continue,
             }
-            FrameRead::Resize(content_size) => size = content_size,
-            FrameRead::Pending => continue,
         }
-    }
-    Err(with_read_error(capture_timeout(), last_read_error.as_ref()))
+        Err(with_read_error(capture_timeout(), last_read_error.as_ref()))
+    })
 }
 
 fn capture_timeout() -> XCapError {
@@ -192,7 +283,8 @@ fn with_read_error(failure: XCapError, last_read_error: Option<&XCapError>) -> X
 
 fn capture_once(
     item: &GraphicsCaptureItem,
-    device: &IDirect3DDevice,
+    device: &WgcDevice,
+    direct3d_device: &IDirect3DDevice,
     size: SizeInt32,
     region: Option<CaptureRegion>,
     deadline: Instant,
@@ -200,7 +292,7 @@ fn capture_once(
 ) -> XCapResult<FrameRead> {
     let frame_pool = guard(
         Direct3D11CaptureFramePool::CreateFreeThreaded(
-            device,
+            direct3d_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             1,
             size,
@@ -215,8 +307,9 @@ fn capture_once(
 
     frame_pool.FrameArrived(
         &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new({
+            let device = device.clone();
             move |frame_pool, _| {
-                let result = read_frame(frame_pool, region, None);
+                let result = read_frame(frame_pool, &device, region, None);
                 if !matches!(result, Ok(FrameRead::Pending)) {
                     let _ = sender.send(result);
                 }
