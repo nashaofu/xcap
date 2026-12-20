@@ -321,7 +321,26 @@ gnome-extensions enable xcap@nashaofu
 
 If GNOME Shell does not recognize the extension after installation, sign out and back in. To enable screenshots, run `gnome-extensions prefs xcap@nashaofu` and turn on **Allow window capture**. This allows apps on the session D-Bus to capture windows by ID.
 
-Disable the older `xcap-windows@nashaofu` and `xcap-window-capture@nashaofu` extensions if installed. For upgrades, add `--force` to `gnome-extensions install`.
+The enumeration extension provides logical frame geometry and stacking order.
+XCap matches the frame to the monitor with the largest positive overlap.
+When the extension is inactive or absent and neither list protocol is available,
+XCap falls back to XWayland.
+
+For GNOME window screenshots, open the preferences for the same extension and
+turn on **Allow window capture**. It is off by default.
+
+```sh
+gnome-extensions prefs xcap@nashaofu
+cargo run --example window_capture
+```
+
+Turning on capture allows applications on the session D-Bus to capture window
+images by ID. `Window::capture_image()` captures the specified window without a
+picker or a focus change. Minimized or closed windows may be unavailable.
+
+Disable the older `xcap-windows@nashaofu` and `xcap-window-capture@nashaofu`
+extensions if installed. For upgrades, add `--force` to
+`gnome-extensions install`.
 
 ## Linux System Requirements
 

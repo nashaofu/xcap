@@ -267,7 +267,22 @@ gnome-extensions enable xcap@nashaofu
 
 如果安装后 GNOME Shell 未识别扩展，请注销并重新登录。窗口截图需要运行 `gnome-extensions prefs xcap@nashaofu` 并开启 **Allow window capture**。开启后，会话 D-Bus 上的应用可以按窗口 ID 截图。
 
-若装过旧版扩展，请停用 `xcap-windows@nashaofu` 和 `xcap-window-capture@nashaofu`。升级时给 `gnome-extensions install` 加上 `--force`。
+枚举扩展提供窗口的逻辑坐标、尺寸和层叠顺序。XCap 以窗口边框和各显示器的逻辑重叠面积
+判断所在显示器。两种列表协议都不可用且枚举扩展未安装或未运行时，XCap 回退到 XWayland。
+
+在 GNOME 下截取窗口时，打开同一个扩展的设置，开启 **Allow window capture**。
+截图开关默认关闭。开启后，会话 D-Bus 上的应用可以按窗口 ID 截图。
+`Window::capture_image()` 直接截取指定窗口，无需选窗或切换焦点。已最小化或关闭的窗口可能无法截图。
+可以按下面的顺序打开设置并运行截图示例：
+
+```sh
+gnome-extensions prefs xcap@nashaofu
+cargo run --example window_capture
+```
+
+如果安装过旧版，请停用 `xcap-windows@nashaofu` 和
+`xcap-window-capture@nashaofu`。升级时给 `gnome-extensions install` 加上
+`--force`。
 
 ## Linux 系统要求
 
