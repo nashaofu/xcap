@@ -1,4 +1,4 @@
-//! Output metadata and the wlroots screenshot fallback.
+//! Wayland output metadata and shared-memory capture.
 //!
 //! Screencopy v2 guarantees shared-memory buffers. Binding at most v2 avoids
 //! requiring GBM/EGL or a DMA-BUF-only path on compositors advertising v3.
@@ -44,6 +44,9 @@ use super::{
     window::{WaylandWindow, WindowList},
 };
 
+mod image_copy;
+pub(crate) use image_copy::capture_window;
+
 fn wayland_error(error: impl ToString) -> XCapError {
     XCapError::WaylandError(error.to_string())
 }
@@ -74,19 +77,29 @@ impl Region {
 }
 
 #[derive(Clone)]
-struct Output {
+pub(super) struct Output {
     proxy: WlOutput,
     xdg: Option<ZxdgOutputV1>,
     global_name: u32,
     name: String,
     refresh: i32,
     region: Region,
+    has_logical_origin: bool,
     pixel_width: i32,
     pixel_height: i32,
     transform: Transform,
 }
 
 impl Output {
+    pub(super) fn id_for_proxy(&self, id: &wayland_client::backend::ObjectId) -> Option<u32> {
+        (self.proxy.id() == *id).then_some(self.global_name)
+    }
+
+    pub(super) fn logical_origin(&self, id: u32) -> Option<(i32, i32)> {
+        (self.global_name == id && self.has_logical_origin)
+            .then_some((self.region.x, self.region.y))
+    }
+
     fn scale(&self) -> Option<f64> {
         if self.region.width <= 0
             || self.region.height <= 0
@@ -116,10 +129,12 @@ struct BufferInfo {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) windows: WindowList,
-    outputs: Vec<Output>,
+    pub(super) outputs: Vec<Output>,
     output_manager: Option<ZxdgOutputManagerV1>,
     shm: Option<WlShm>,
     screencopy: Option<ZwlrScreencopyManagerV1>,
+    screencopy_frame: Option<ZwlrScreencopyFrameV1>,
+    image_copy: image_copy::Globals,
     synced: Option<WlCallback>,
     buffer: Option<BufferInfo>,
     ready: bool,
@@ -201,14 +216,35 @@ impl Session {
         self.deadline = Instant::now() + Duration::from_secs(10);
         self.state.failure = None;
         self.sync()?;
-        while self
-            .state
-            .windows
-            .subscribe(&self.registry, &self.queue.handle())
-        {
+        while self.state.windows.subscribe(
+            &self.registry,
+            &self.queue.handle(),
+            self.state.shm.is_some() && self.state.image_copy.supports_windows(),
+        ) {
             self.sync()?;
         }
-        self.state.windows.snapshot()
+        let bound_outputs = self.state.windows.uses_cosmic()
+            && self
+                .state
+                .output_manager
+                .clone()
+                .is_some_and(|manager| self.bind_xdg_outputs(&manager));
+        if bound_outputs {
+            self.sync()?;
+        }
+        if self.state.windows.cosmic_requests_pending {
+            // COSMIC can send the initial properties after processing wl_display.sync.
+            // Keep the base window list if an extension handle never gets a state event.
+            let deadline = self
+                .deadline
+                .min(Instant::now() + Duration::from_millis(250));
+            self.wait_until_deadline(deadline, |state| state.windows.cosmic_initialized())?;
+            self.state.windows.cosmic_requests_pending = false;
+        }
+        if self.state.windows.request_metadata(&self.queue.handle()) {
+            self.sync()?;
+        }
+        self.state.windows.snapshot(&self.state.outputs)
     }
 
     fn refresh(&mut self) -> XCapResult<()> {
@@ -218,17 +254,9 @@ impl Session {
         let manager = self
             .state
             .output_manager
-            .as_ref()
+            .clone()
             .ok_or_else(|| wayland_error("Compositor does not support xdg-output"))?;
-        for output in &mut self.state.outputs {
-            if output.xdg.is_none() {
-                output.xdg = Some(manager.get_xdg_output(
-                    &output.proxy,
-                    &self.queue.handle(),
-                    output.global_name,
-                ));
-            }
-        }
+        self.bind_xdg_outputs(&manager);
         // The new wl_output and xdg_output bindings need another round trip.
         self.sync()?;
         if !self
@@ -242,6 +270,21 @@ impl Session {
         Ok(())
     }
 
+    fn bind_xdg_outputs(&mut self, manager: &ZxdgOutputManagerV1) -> bool {
+        let mut bound = false;
+        for output in &mut self.state.outputs {
+            if output.xdg.is_none() {
+                output.xdg = Some(manager.get_xdg_output(
+                    &output.proxy,
+                    &self.queue.handle(),
+                    output.global_name,
+                ));
+                bound = true;
+            }
+        }
+        bound
+    }
+
     fn sync(&mut self) -> XCapResult<()> {
         // A timed-out request on an inherited connection can complete later.
         let callback = self.connection.display().sync(&self.queue.handle(), ());
@@ -249,9 +292,21 @@ impl Session {
     }
 
     fn wait_until(&mut self, done: impl Fn(&State) -> bool) -> XCapResult<()> {
+        if self.wait_until_deadline(self.deadline, done)? {
+            Ok(())
+        } else {
+            Err(wayland_error("Timed out waiting for the compositor"))
+        }
+    }
+
+    fn wait_until_deadline(
+        &mut self,
+        deadline: Instant,
+        done: impl Fn(&State) -> bool,
+    ) -> XCapResult<bool> {
         loop {
-            if Instant::now() >= self.deadline {
-                return Err(wayland_error("Timed out waiting for the compositor"));
+            if Instant::now() >= deadline {
+                return Ok(false);
             }
             self.queue
                 .dispatch_pending(&mut self.state)
@@ -260,7 +315,7 @@ impl Session {
                 return Err(wayland_error(error));
             }
             if done(&self.state) {
-                return Ok(());
+                return Ok(true);
             }
             let Some(guard) = self.queue.prepare_read() else {
                 continue;
@@ -275,7 +330,7 @@ impl Session {
                 }
                 Err(error) => return Err(wayland_error(error)),
             };
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout = Timespec {
                 tv_sec: remaining.as_secs() as _,
                 tv_nsec: remaining.subsec_nanos() as _,
@@ -288,7 +343,7 @@ impl Session {
             };
             let mut fds = [PollFd::from_borrowed_fd(backend.poll_fd(), events)];
             match poll(&mut fds, Some(&timeout)) {
-                Ok(0) => return Err(wayland_error("Timed out waiting for the compositor")),
+                Ok(0) => return Ok(false),
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(wayland_error(error)),
@@ -330,21 +385,39 @@ impl Session {
             (),
         );
         defer! { frame.destroy(); }
+        self.state.screencopy_frame = Some(frame.clone());
+        let result = self.copy_output_frame(&frame, output.transform);
+        self.state.screencopy_frame = None;
+        result
+    }
+
+    fn copy_output_frame(
+        &mut self,
+        frame: &ZwlrScreencopyFrameV1,
+        transform: Transform,
+    ) -> XCapResult<RgbaImage> {
         self.wait_until(|state| state.buffer.is_some())?;
         let info = self
             .state
             .buffer
             .ok_or_else(|| wayland_error("No shared-memory buffer"))?;
+        let buffer = self.shm_buffer(info)?;
+        frame.copy(&buffer.proxy);
+        self.wait_until(|state| state.ready)?;
+        buffer.image(self.state.y_invert, transform)
+    }
+
+    fn shm_buffer(&self, info: BufferInfo) -> XCapResult<ShmBuffer> {
         let length = info.byte_length()?;
-        let mut file = File::from(
-            memfd_create("xcap-screencopy", MemfdFlags::CLOEXEC).map_err(wayland_error)?,
-        );
-        file.set_len(length as u64)?;
         let shm = self
             .state
             .shm
             .as_ref()
             .ok_or_else(|| wayland_error("Compositor does not support wl_shm"))?;
+        let file = File::from(
+            memfd_create("xcap-screencopy", MemfdFlags::CLOEXEC).map_err(wayland_error)?,
+        );
+        file.set_len(length as u64)?;
         let pool = shm.create_pool(file.as_fd(), length as i32, &self.queue.handle(), ());
         let buffer = pool.create_buffer(
             0,
@@ -356,14 +429,33 @@ impl Session {
             (),
         );
         pool.destroy();
-        defer! { buffer.destroy(); }
-        frame.copy(&buffer);
-        self.wait_until(|state| state.ready)?;
+        Ok(ShmBuffer {
+            proxy: buffer,
+            file,
+            info,
+        })
+    }
+}
+
+struct ShmBuffer {
+    proxy: WlBuffer,
+    file: File,
+    info: BufferInfo,
+}
+
+impl ShmBuffer {
+    fn image(mut self, y_invert: bool, transform: Transform) -> XCapResult<RgbaImage> {
         // Read only after ready; no unsafe shared-memory mapping is necessary.
-        let mut data = allocate_bytes(length)?;
-        file.read_exact(&mut data)?;
-        let image = decode_buffer(info, &data, self.state.y_invert)?;
-        Ok(transform_image(image, output.transform))
+        let mut data = allocate_bytes(self.info.byte_length()?)?;
+        self.file.read_exact(&mut data)?;
+        let image = decode_buffer(self.info, &data, y_invert)?;
+        Ok(transform_image(image, transform))
+    }
+}
+
+impl Drop for ShmBuffer {
+    fn drop(&mut self) {
+        self.proxy.destroy();
     }
 }
 
@@ -747,6 +839,7 @@ impl Dispatch<WlRegistry, ()> for State {
                         width: 0,
                         height: 0,
                     },
+                    has_logical_origin: false,
                     pixel_width: 0,
                     pixel_height: 0,
                     transform: Transform::Normal,
@@ -758,9 +851,16 @@ impl Dispatch<WlRegistry, ()> for State {
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy = Some(registry.bind(name, version.min(2), qh, ()));
                 }
-                _ => state.windows.global(&interface, name),
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    state.image_copy.toplevel = Some(name);
+                }
+                "ext_image_copy_capture_manager_v1" => {
+                    state.image_copy.capture = Some(name);
+                }
+                _ => state.windows.global(&interface, name, version),
             },
             wl_registry::Event::GlobalRemove { name } => {
+                state.image_copy.remove(name);
                 state.windows.remove_global(name);
                 if let Some(index) = state.outputs.iter().position(|o| o.global_name == name) {
                     let output = state.outputs.remove(index);
@@ -850,6 +950,7 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
         match event {
             zxdg_output_v1::Event::Name { name } => output.name = name,
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                output.has_logical_origin = true;
                 output.region.x = x;
                 output.region.y = y;
             }
@@ -865,12 +966,15 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
 impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
     fn event(
         state: &mut Self,
-        _: &ZwlrScreencopyFrameV1,
+        frame: &ZwlrScreencopyFrameV1,
         event: zwlr_screencopy_frame_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.screencopy_frame.as_ref() != Some(frame) {
+            return;
+        }
         match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
                 format: WEnum::Value(format),

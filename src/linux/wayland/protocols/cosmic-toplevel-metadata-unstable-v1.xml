@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="cosmic_toplevel_metadata_unstable_v1">
+  <copyright>SPDX-License-Identifier: Apache-2.0 OR GPL-3.0-only</copyright>
+
+  <interface name="zcosmic_toplevel_metadata_manager_v1" version="1">
+    <description summary="metadata for mapped top-level windows">
+      This interface provides point-in-time metadata for mapped windows
+      identified by ext_foreign_toplevel_handle_v1.identifier. Identifiers
+      are opaque and have the same lifetime as in that protocol.
+
+      The compositor controls access to this global and may withhold
+      individual properties or windows. Binding this global does not
+      change access to ext_foreign_toplevel_list_v1.
+    </description>
+
+    <enum name="property" bitfield="true">
+      <entry name="process_id" value="1" summary="process owning the Wayland connection"/>
+      <entry name="stacking_order" value="2" summary="window stacking per output"/>
+    </enum>
+
+    <enum name="error">
+      <entry name="invalid_properties" value="0" summary="unknown property flags"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager">
+        Existing snapshots remain valid.
+      </description>
+    </request>
+
+    <request name="get_snapshot">
+      <description summary="request selected properties">
+        Each requested property is sent only when available and permitted.
+        The compositor ends the snapshot with done, even if no properties
+        are available. Unknown property bits are a protocol error.
+      </description>
+      <arg name="snapshot" type="new_id" interface="zcosmic_toplevel_metadata_snapshot_v1"/>
+      <arg name="properties" type="uint" enum="property"/>
+    </request>
+  </interface>
+
+  <interface name="zcosmic_toplevel_metadata_snapshot_v1" version="1">
+    <request name="destroy" type="destructor"/>
+
+    <event name="process_id">
+      <description summary="native Wayland client process">
+        The PID identifies the process whose credentials the compositor
+        obtained for the Wayland connection, in the compositor's PID
+        namespace. Proxies and multi-process applications may use a different
+        process to render a window. A PID is sent at most once per window.
+        The compositor must not substitute the XWayland server's PID for
+        that of an X11 application.
+      </description>
+      <arg name="identifier" type="string"/>
+      <arg name="pid" type="uint"/>
+    </event>
+
+    <event name="stacking_order">
+      <description summary="window order on one output">
+        The index describes the order of mapped top-level windows in the
+        currently displayed workspace of this output, including visible
+        sticky windows. A higher index is closer to the front. Indices
+        are comparable only on the same output and within this snapshot.
+        A window may appear on more than one output. Minimized windows,
+        inactive tabs, and surfaces outside this order are omitted.
+        This does not report per-pixel occlusion, shell overlays, or popups.
+        The compositor may omit the order during workspace transitions.
+      </description>
+      <arg name="identifier" type="string"/>
+      <arg name="output" type="object" interface="wl_output"/>
+      <arg name="index" type="uint"/>
+    </event>
+
+    <event name="done">
+      <description summary="the snapshot is complete">
+        The compositor sends no further events on this object. The client
+        should destroy it after processing the snapshot.
+      </description>
+    </event>
+  </interface>
+</protocol>

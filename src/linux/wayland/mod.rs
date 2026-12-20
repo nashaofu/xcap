@@ -4,6 +4,7 @@ use std::{
 };
 
 pub(super) mod capture;
+mod cosmic;
 pub(super) mod screencopy;
 pub(super) mod video_recorder;
 pub(super) mod window;

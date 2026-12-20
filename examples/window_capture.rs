@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (index, window) in windows.into_iter().enumerate() {
         // The window may disappear or become unavailable after enumeration.
         let capture = (|| -> xcap::XCapResult<_> {
-            if window.is_minimized()? {
+            if matches!(window.is_minimized(), Ok(true)) {
                 return Ok(None);
             }
             let title = window.title()?;

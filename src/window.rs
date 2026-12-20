@@ -17,7 +17,10 @@ impl Window {
     /// List windows, sorted by z coordinate where the backend provides it.
     ///
     /// On Wayland, the compositor controls which windows it exposes. XCap
-    /// prefers ext-foreign-toplevel-list, then wlr-foreign-toplevel-management.
+    /// prefers ext-foreign-toplevel-list when standard shared-memory window
+    /// capture is advertised. Otherwise it tries wlr-foreign-toplevel-management
+    /// before ext-foreign-toplevel-list. With the standard list, XCap also uses
+    /// COSMIC toplevel info v2 or later when available.
     /// If neither is available, this lists XWayland windows via X11.
     /// Native Wayland window properties are snapshots. Call this method again
     /// to refresh them. Properties unavailable through the protocol, including
@@ -43,6 +46,9 @@ impl Window {
     /// For X11 and XWayland windows, prefers the local client PID reported by
     /// the X server via X-Resource 1.2. If unavailable, reads the client-provided
     /// `_NET_WM_PID` property. The fallback value is unverified.
+    ///
+    /// On native COSMIC Wayland, the optional XCap metadata extension reports
+    /// the PID of the Wayland client in the compositor's PID namespace.
     pub fn pid(&self) -> XCapResult<u32> {
         self.impl_window.pid()
     }
@@ -60,27 +66,46 @@ impl Window {
     pub fn title(&self) -> XCapResult<String> {
         self.impl_window.title()
     }
-    /// The window current monitor
+    /// The window current monitor.
+    ///
+    /// On Wayland, this uses the output reported by the compositor.
+    /// If the compositor reports zero or multiple outputs, this returns
+    /// [`crate::XCapError::NotSupported`].
     pub fn current_monitor(&self) -> XCapResult<Monitor> {
         Ok(Monitor::new(self.impl_window.current_monitor()?))
     }
     /// The window x coordinate.
+    ///
+    /// On COSMIC Wayland, this is a global logical coordinate.
     pub fn x(&self) -> XCapResult<i32> {
         self.impl_window.x()
     }
     /// The window y coordinate.
+    ///
+    /// On COSMIC Wayland, this is a global logical coordinate.
     pub fn y(&self) -> XCapResult<i32> {
         self.impl_window.y()
     }
     /// The window z coordinate.
+    ///
+    /// On COSMIC, version 2 of the optional XCap metadata extension reports
+    /// stacking order within the active workspace of a single output. Higher
+    /// values are closer to the front. Windows without a rank return
+    /// [`crate::XCapError::NotSupported`].
     pub fn z(&self) -> XCapResult<i32> {
         self.impl_window.z()
     }
     /// The window pixel width.
+    ///
+    /// On COSMIC Wayland, this is the width in logical units. For a window
+    /// spanning multiple outputs, the reported dimensions must agree.
     pub fn width(&self) -> XCapResult<u32> {
         self.impl_window.width()
     }
     /// The window pixel height.
+    ///
+    /// On COSMIC Wayland, this is the height in logical units. For a window
+    /// spanning multiple outputs, the reported dimensions must agree.
     pub fn height(&self) -> XCapResult<u32> {
         self.impl_window.height()
     }
@@ -92,7 +117,7 @@ impl Window {
     pub fn is_maximized(&self) -> XCapResult<bool> {
         self.impl_window.is_maximized()
     }
-    /// The window is focused. On Wayland, the wlr backend reports activation.
+    /// The window is focused. On Wayland, supported backends report activation.
     pub fn is_focused(&self) -> XCapResult<bool> {
         self.impl_window.is_focused()
     }
@@ -100,6 +125,11 @@ impl Window {
 
 impl Window {
     /// Capture an image of this window.
+    ///
+    /// On Wayland, the compositor must expose the foreign toplevel capture
+    /// source and image copy capture protocols and offer a supported
+    /// shared-memory format. The window must still be open in its enumeration
+    /// session. The image size is in pixels.
     ///
     /// On Windows, the GDI backend uses the thread DPI API to crop invisible
     /// window borders in physical coordinates. On older systems, it crops

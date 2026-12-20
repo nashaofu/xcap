@@ -1,0 +1,342 @@
+diff --git a/src/state.rs b/src/state.rs
+index 6e11ca0f870ede36418d1afc200540d14942d2ae..0077d84bb2921479d99d0a2896a276e1109245ae 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -663,7 +663,7 @@ pub fn client_has_no_security_context(client: &Client) -> bool {
+         .is_none_or(|client_state| client_state.security_context.is_none())
+ }
+ 
+-fn client_not_sandboxed(client: &Client) -> bool {
++pub(crate) fn client_not_sandboxed(client: &Client) -> bool {
+     client
+         .get_data::<ClientState>()
+         .is_some_and(|client_state| client_state.not_sandboxed())
+@@ -770,6 +770,7 @@ impl State {
+         let xdg_activation_state = XdgActivationState::new::<State>(dh);
+         let xdg_foreign_state = XdgForeignState::new::<State>(dh);
+         let toplevel_info_state = ToplevelInfoState::new(dh, client_not_sandboxed);
++        crate::wayland::protocols::toplevel_info::register_metadata(dh);
+         let toplevel_management_state = ToplevelManagementState::new::<State, _>(
+             dh,
+             vec![
+diff --git a/src/wayland/protocols/cosmic-toplevel-metadata-unstable-v1.xml b/src/wayland/protocols/cosmic-toplevel-metadata-unstable-v1.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4e13486acf58170ac69bb15a09b5f48cf8d13a4
+--- /dev/null
++++ b/src/wayland/protocols/cosmic-toplevel-metadata-unstable-v1.xml
+@@ -0,0 +1,81 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="cosmic_toplevel_metadata_unstable_v1">
++  <copyright>SPDX-License-Identifier: Apache-2.0 OR GPL-3.0-only</copyright>
++
++  <interface name="zcosmic_toplevel_metadata_manager_v1" version="1">
++    <description summary="metadata for mapped top-level windows">
++      This interface provides point-in-time metadata for mapped windows
++      identified by ext_foreign_toplevel_handle_v1.identifier. Identifiers
++      are opaque and have the same lifetime as in that protocol.
++
++      The compositor controls access to this global and may withhold
++      individual properties or windows. Binding this global does not
++      change access to ext_foreign_toplevel_list_v1.
++    </description>
++
++    <enum name="property" bitfield="true">
++      <entry name="process_id" value="1" summary="process owning the Wayland connection"/>
++      <entry name="stacking_order" value="2" summary="window stacking per output"/>
++    </enum>
++
++    <enum name="error">
++      <entry name="invalid_properties" value="0" summary="unknown property flags"/>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the manager">
++        Existing snapshots remain valid.
++      </description>
++    </request>
++
++    <request name="get_snapshot">
++      <description summary="request selected properties">
++        Each requested property is sent only when available and permitted.
++        The compositor ends the snapshot with done, even if no properties
++        are available. Unknown property bits are a protocol error.
++      </description>
++      <arg name="snapshot" type="new_id" interface="zcosmic_toplevel_metadata_snapshot_v1"/>
++      <arg name="properties" type="uint" enum="property"/>
++    </request>
++  </interface>
++
++  <interface name="zcosmic_toplevel_metadata_snapshot_v1" version="1">
++    <request name="destroy" type="destructor"/>
++
++    <event name="process_id">
++      <description summary="native Wayland client process">
++        The PID identifies the process whose credentials the compositor
++        obtained for the Wayland connection, in the compositor's PID
++        namespace. Proxies and multi-process applications may use a different
++        process to render a window. A PID is sent at most once per window.
++        The compositor must not substitute the XWayland server's PID for
++        that of an X11 application.
++      </description>
++      <arg name="identifier" type="string"/>
++      <arg name="pid" type="uint"/>
++    </event>
++
++    <event name="stacking_order">
++      <description summary="window order on one output">
++        The index describes the order of mapped top-level windows in the
++        currently displayed workspace of this output, including visible
++        sticky windows. A higher index is closer to the front. Indices
++        are comparable only on the same output and within this snapshot.
++        A window may appear on more than one output. Minimized windows,
++        inactive tabs, and surfaces outside this order are omitted.
++        This does not report per-pixel occlusion, shell overlays, or popups.
++        The compositor may omit the order during workspace transitions.
++      </description>
++      <arg name="identifier" type="string"/>
++      <arg name="output" type="object" interface="wl_output"/>
++      <arg name="index" type="uint"/>
++    </event>
++
++    <event name="done">
++      <description summary="the snapshot is complete">
++        The compositor sends no further events on this object. The client
++        should destroy it after processing the snapshot.
++      </description>
++    </event>
++  </interface>
++</protocol>
+diff --git a/src/wayland/protocols/toplevel_info.rs b/src/wayland/protocols/toplevel_info.rs
+index 453a04cc63757cef413cbc9897a091dde37d45b0..283a5ad24a7577aa62fd416dcaeff5d9fbc40b07 100644
+--- a/src/wayland/protocols/toplevel_info.rs
++++ b/src/wayland/protocols/toplevel_info.rs
+@@ -733,3 +733,6 @@ macro_rules! delegate_toplevel_info {
+     };
+ }
+ pub(crate) use delegate_toplevel_info;
++
++mod metadata;
++pub(crate) use metadata::register_metadata;
+diff --git a/src/wayland/protocols/toplevel_info/metadata.rs b/src/wayland/protocols/toplevel_info/metadata.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..14d405432a1de09e1438980310be41e82c41c0ff
+--- /dev/null
++++ b/src/wayland/protocols/toplevel_info/metadata.rs
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++use std::{collections::HashSet, ops::ControlFlow};
++
++use smithay::{
++    output::Output,
++    reexports::wayland_server::{
++        Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
++    },
++    wayland::seat::WaylandFocus,
++};
++
++use crate::{
++    backend::render::ElementFilter,
++    shell::{
++        CosmicSurface, Shell,
++        focus::{FocusTarget, Stage, render_input_order},
++    },
++    state::{State, client_not_sandboxed},
++    utils::quirks::workspace_overview_is_open,
++};
++
++use super::ToplevelState;
++
++mod protocol {
++    use wayland_server;
++    use wayland_server::protocol::*;
++
++    pub mod __interfaces {
++        use wayland_server::protocol::__interfaces::*;
++        wayland_scanner::generate_interfaces!(
++            "src/wayland/protocols/cosmic-toplevel-metadata-unstable-v1.xml"
++        );
++    }
++
++    use self::__interfaces::*;
++    wayland_scanner::generate_server_code!(
++        "src/wayland/protocols/cosmic-toplevel-metadata-unstable-v1.xml"
++    );
++}
++
++use protocol::{
++    zcosmic_toplevel_metadata_manager_v1::{
++        self as manager, Property, ZcosmicToplevelMetadataManagerV1,
++    },
++    zcosmic_toplevel_metadata_snapshot_v1::{self as snapshot, ZcosmicToplevelMetadataSnapshotV1},
++};
++
++pub(crate) fn register_metadata(dh: &DisplayHandle) {
++    dh.create_global::<State, ZcosmicToplevelMetadataManagerV1, _>(1, ());
++}
++
++impl GlobalDispatch<ZcosmicToplevelMetadataManagerV1, ()> for State {
++    fn bind(
++        _: &mut Self,
++        _: &DisplayHandle,
++        _: &Client,
++        resource: New<ZcosmicToplevelMetadataManagerV1>,
++        _: &(),
++        data_init: &mut DataInit<'_, Self>,
++    ) {
++        data_init.init(resource, ());
++    }
++
++    fn can_view(client: Client, _: &()) -> bool {
++        client_not_sandboxed(&client)
++    }
++}
++
++fn visible_order(shell: &Shell, output: &Output) -> Option<Vec<CosmicSurface>> {
++    let (None, workspace) = shell.workspaces.active(output)? else {
++        return None;
++    };
++    if workspace_overview_is_open(output) {
++        return None;
++    }
++    let seat = shell.seats.last_active();
++    let (_, workspace_index) = shell.workspaces.active_num(output);
++    let mut order = Vec::new();
++    render_input_order::<()>(
++        shell,
++        output,
++        None,
++        (workspace.handle, workspace_index),
++        ElementFilter::All,
++        |stage| {
++            match stage {
++                Stage::Sticky(layout) => {
++                    order.extend(layout.mapped().map(|mapped| mapped.active_window()));
++                }
++                Stage::Workspace { workspace, .. } => {
++                    let fullscreen = workspace.get_fullscreen(seat);
++                    let fullscreen_focused = matches!(
++                        workspace.focus_stack.get(seat).last(),
++                        Some(FocusTarget::Fullscreen(_))
++                    );
++                    // Match the steady workspace render order for fullscreen surfaces.
++                    if fullscreen_focused && let Some(fullscreen) = fullscreen {
++                        order.push(fullscreen.surface.clone());
++                    } else {
++                        order.extend(workspace.mapped().map(|mapped| mapped.active_window()));
++                        if let Some(fullscreen) = fullscreen {
++                            order.push(fullscreen.surface.clone());
++                        }
++                    }
++                }
++                _ => {}
++            }
++            ControlFlow::Continue(())
++        },
++    )
++    .ok()?;
++    let mut seen = HashSet::new();
++    order.retain(|surface| !surface.is_minimized() && seen.insert(surface.clone()));
++    order.reverse();
++    Some(order)
++}
++
++fn identifier(window: &CosmicSurface, output: Option<&Output>) -> Option<String> {
++    let toplevel = window.user_data().get::<ToplevelState>()?.lock().unwrap();
++    if output.is_some_and(|output| !toplevel.outputs.contains(output)) {
++        return None;
++    }
++    Some(toplevel.foreign_handle()?.identifier())
++}
++
++impl Dispatch<ZcosmicToplevelMetadataManagerV1, ()> for State {
++    fn request(
++        state: &mut Self,
++        client: &Client,
++        manager: &ZcosmicToplevelMetadataManagerV1,
++        request: manager::Request,
++        _: &(),
++        dh: &DisplayHandle,
++        data_init: &mut DataInit<'_, Self>,
++    ) {
++        let manager::Request::GetSnapshot {
++            snapshot,
++            properties,
++        } = request
++        else {
++            return;
++        };
++        let WEnum::Value(properties) = properties else {
++            manager.post_error(
++                manager::Error::InvalidProperties,
++                "Unknown metadata property flags",
++            );
++            return;
++        };
++        let snapshot = data_init.init(snapshot, ());
++
++        if properties.contains(Property::ProcessId)
++            && let Ok(requester) = client.get_credentials(dh)
++        {
++            for window in &state.common.toplevel_info_state.toplevels {
++                // For X11 windows the Wayland peer is XWayland itself.
++                if window.x11_surface().is_some() {
++                    continue;
++                }
++                let Some(credentials) = window
++                    .wl_surface()
++                    .and_then(|surface| surface.client())
++                    .and_then(|owner| owner.get_credentials(dh).ok())
++                    .filter(|owner| owner.uid == requester.uid)
++                else {
++                    continue;
++                };
++                if let Ok(pid) = u32::try_from(credentials.pid)
++                    && pid != 0
++                    && let Some(identifier) = identifier(window, None)
++                {
++                    snapshot.process_id(identifier, pid);
++                }
++            }
++        }
++
++        if properties.contains(Property::StackingOrder) {
++            let shell = state.common.shell.read();
++            for output in shell.outputs() {
++                let resources: Vec<_> = output.client_outputs(client).collect();
++                if resources.is_empty() {
++                    continue;
++                }
++                if let Some(order) = visible_order(&shell, output) {
++                    for (index, identifier) in order
++                        .iter()
++                        .filter_map(|window| identifier(window, Some(output)))
++                        .enumerate()
++                    {
++                        if let Ok(index) = u32::try_from(index) {
++                            for resource in &resources {
++                                snapshot.stacking_order(identifier.clone(), resource, index);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        snapshot.done();
++    }
++}
++
++impl Dispatch<ZcosmicToplevelMetadataSnapshotV1, ()> for State {
++    fn request(
++        _: &mut Self,
++        _: &Client,
++        _: &ZcosmicToplevelMetadataSnapshotV1,
++        request: snapshot::Request,
++        _: &(),
++        _: &DisplayHandle,
++        _: &mut DataInit<'_, Self>,
++    ) {
++        let snapshot::Request::Destroy = request;
++    }
++}

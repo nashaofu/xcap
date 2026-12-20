@@ -269,6 +269,24 @@ cargo run --example monitor_record_options -- --help
 `height()` 一致。启用缩放时，返回图像的像素数可能更多。Wayland 的 Portal
 截图回退按整个桌面等比缩放换算坐标，截图宽高比与桌面不匹配时会返回错误。
 
+Wayland 合成器公开标准窗口截图协议和共享内存时，窗口枚举优先使用
+`ext_foreign_toplevel_list_v1`。其他情况下优先使用 `zwlr_foreign_toplevel_manager_v1`。
+两种协议都提供窗口标题和应用 ID。wlr 协议和 COSMIC
+扩展（`zcosmic_toplevel_info_v1` 第 2 版及以上）还提供激活、最小化、最大化状态和
+窗口所在的输出。合成器恰好报告一个输出且能读取该输出的显示器信息时，
+`current_monitor()` 返回对应的显示器。COSMIC 的窗口位置和尺寸使用逻辑单位。
+全局位置需要唯一输出及其逻辑原点。窗口跨屏时，如果各输出都报告了相同的正数宽高，
+XCap 也会返回其尺寸。原生 Wayland 窗口属性是枚举时的快照。支持
+`zcosmic_toplevel_metadata_manager_v1` 扩展的 COSMIC 构建也提供原生 Wayland 客户端
+PID 和各输出的窗口层叠顺序。XCap 为单个输出的当前工作区内可见顶层窗口返回层叠序号，
+同一输出内数值越大越靠前。XCap 也支持此前本地元数据协议的第 2 版。
+无法获取的属性返回 `XCapError::NotSupported`。合成器未公开这两种列表协议时，
+仅通过 XWayland 枚举窗口。
+
+原生 Wayland 窗口截图使用窗口捕获源和图像复制捕获协议，帧数据通过共享内存传递。
+该路径要求窗口由 `ext_foreign_toplevel_list_v1` 枚举，并且合成器公开这两项捕获协议。
+截图尺寸以缓冲区像素为准。窗口在枚举后关闭时，截图会返回错误。
+
 Wayland 显示器位置变更后，截图会跟随原来的输出设备。如果显示器断开或在桌面截图期间
 发生移动，请重新枚举显示器后重试。部分合成器无法提供主显示器信息。
 

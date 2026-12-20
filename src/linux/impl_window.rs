@@ -68,42 +68,78 @@ impl ImplWindow {
         }
     }
 
-    fn xorg(&self) -> XCapResult<&XorgWindow> {
+    pub fn pid(&self) -> XCapResult<u32> {
         match self {
-            Self::Xorg(window) => Ok(window),
-            Self::Wayland(_) => Err(XCapError::NotSupported),
+            Self::Xorg(window) => window.pid(),
+            Self::Wayland(window) => window.pid.ok_or(XCapError::NotSupported),
         }
     }
 
-    pub fn pid(&self) -> XCapResult<u32> {
-        self.xorg()?.pid()
-    }
-
     pub fn current_monitor(&self) -> XCapResult<ImplMonitor> {
-        self.xorg()?.current_monitor()
+        match self {
+            Self::Xorg(window) => window.current_monitor(),
+            Self::Wayland(window) => {
+                let id = window.monitor_id.ok_or(XCapError::NotSupported)?;
+                screencopy::monitors()?
+                    .into_iter()
+                    .find(|monitor| monitor.id == id)
+                    .map(ImplMonitor::Wayland)
+                    .ok_or(XCapError::NotSupported)
+            }
+        }
     }
 
     pub fn x(&self) -> XCapResult<i32> {
-        self.xorg()?.x()
+        match self {
+            Self::Xorg(window) => window.x(),
+            Self::Wayland(window) => window
+                .position
+                .map(|(x, _)| x)
+                .ok_or(XCapError::NotSupported),
+        }
     }
 
     pub fn y(&self) -> XCapResult<i32> {
-        self.xorg()?.y()
+        match self {
+            Self::Xorg(window) => window.y(),
+            Self::Wayland(window) => window
+                .position
+                .map(|(_, y)| y)
+                .ok_or(XCapError::NotSupported),
+        }
     }
 
     pub fn z(&self) -> XCapResult<i32> {
-        self.xorg()?.z()
+        match self {
+            Self::Xorg(window) => window.z(),
+            Self::Wayland(window) => window.z.ok_or(XCapError::NotSupported),
+        }
     }
 
     pub fn width(&self) -> XCapResult<u32> {
-        self.xorg()?.width()
+        match self {
+            Self::Xorg(window) => window.width(),
+            Self::Wayland(window) => window
+                .size
+                .map(|(width, _)| width)
+                .ok_or(XCapError::NotSupported),
+        }
     }
 
     pub fn height(&self) -> XCapResult<u32> {
-        self.xorg()?.height()
+        match self {
+            Self::Xorg(window) => window.height(),
+            Self::Wayland(window) => window
+                .size
+                .map(|(_, height)| height)
+                .ok_or(XCapError::NotSupported),
+        }
     }
 
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
-        self.xorg()?.capture_image()
+        match self {
+            Self::Xorg(window) => window.capture_image(),
+            Self::Wayland(window) => screencopy::capture_window(window.id),
+        }
     }
 }

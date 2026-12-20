@@ -308,12 +308,31 @@ To request HDR recording, set `VideoRecorderOptions::default().dynamic_range(Dyn
 
 **Source compatibility.** Complete struct literals for `VideoRecorderOptions` and `Frame` now require `dynamic_range` and `hdr`, respectively. Use the options builder and `Frame::new` or `Frame::new_at` for SDR frames, or add the new fields to existing literals. Use `..` in destructuring patterns when you only need selected fields.
 
-On Wayland, window enumeration uses the compositor's `ext_foreign_toplevel_list_v1`
-or `zwlr_foreign_toplevel_manager_v1` protocol when available. Native window
-properties are snapshots. Unsupported properties return `XCapError::NotSupported`,
-including geometry, PID, stacking order and window screenshots. The wlr
-protocol also reports activation, minimization and maximization. When neither
-protocol is available, enumeration uses the XWayland window list.
+On Wayland, window enumeration prefers `ext_foreign_toplevel_list_v1` when the
+compositor advertises the standard window capture protocols and shared memory.
+Otherwise, XCap tries `zwlr_foreign_toplevel_manager_v1` first. Both provide the window title
+and application ID. The wlr protocol and the COSMIC extension
+(`zcosmic_toplevel_info_v1` version 2 or later) also report activation,
+minimization, maximization and output membership. XCap resolves the current
+monitor when the compositor reports exactly one output and its monitor metadata
+is available. On COSMIC, window geometry uses logical units. Global position
+requires a single output and its logical origin. For a window spanning
+multiple outputs, XCap reports its size when all outputs report the same
+positive dimensions. Native Wayland
+window properties are snapshots. A COSMIC build with the
+`zcosmic_toplevel_metadata_manager_v1` extension also provides the native
+Wayland client's PID and each output's window stacking order. XCap reports a
+stacking index for visible top-level windows in the active workspace of a
+single output. Higher values are closer to the front on that output.
+XCap also supports version 2 of the earlier local metadata protocol.
+Unavailable properties return `XCapError::NotSupported`.
+When neither list protocol is available, enumeration uses the XWayland window list.
+
+Native Wayland window capture uses the foreign toplevel capture source and
+image copy capture protocols with shared-memory buffers. This path requires a
+window enumerated through `ext_foreign_toplevel_list_v1` and a compositor that
+exposes both capture protocols. The image uses the capture buffer's pixel
+dimensions. A window may become unavailable after enumeration.
 
 On Wayland, X11 window-to-monitor lookup matches XRandR and native Wayland outputs
 by name when native outputs are available. Reporting a primary monitor also

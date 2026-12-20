@@ -114,6 +114,7 @@ windows = { version = "0.101.0", features = [
 ] }
 
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+bitflags = "2.13"
 ashpd = { version = "0.14.3", default-features = false, features = [
   "async-io",
   "screencast",
@@ -125,9 +126,11 @@ pollster = "1.0.3"
 rand = "0.10.5"
 rustix = { version = "1.1.6", features = ["event", "fs"] }
 url = "2.5.9"
+wayland-backend = "0.3.17"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+wayland-scanner = "0.31.11"
 xcb = { version = "1.7.1", features = ["randr", "res"] }
 
 [dev-dependencies]
