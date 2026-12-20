@@ -246,14 +246,14 @@ cargo run --example monitor_record_options -- --help
 ### KDE Plasma 6 Wayland 接入
 
 原生 Wayland 窗口枚举或截图支持不足时，可安装 KWin 桥接服务。安装脚本随 XCap
-仓库和 GitHub Release 源码归档分发。crates.io 包提供库和桥接协议。
+仓库和 GitHub Release 源码归档分发。crates.io 包提供客户端库。
 请在源码根目录运行以下命令。
 
 ```sh
-./bridge/kwin/install.sh
+./kwin-bridge/install.sh
 ```
 
-桥接服务运行时，会话 D-Bus 上的应用可以请求窗口信息和截图。运行 `./bridge/kwin/disable.sh` 可停止服务并取消自启动，运行 `./bridge/kwin/uninstall.sh` 还会移除已安装文件和截图权限。[桥接协议](bridge/README.md)
+桥接服务运行时，会话 D-Bus 上的应用可以请求窗口信息和截图。运行 `./kwin-bridge/disable.sh` 可停止服务并取消自启动，运行 `./kwin-bridge/uninstall.sh` 还会移除已安装文件和截图权限。[桥接协议](kwin-bridge/README.md)
 
 ### GNOME Wayland 接入
 

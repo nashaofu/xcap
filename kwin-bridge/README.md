@@ -1,11 +1,16 @@
 # XCap bridge protocol v1
 
-A desktop backend owns `org.nashaofu.XCap.Bridge` on the session D-Bus and
-exports the [v1 interfaces](org.nashaofu.XCap.Bridge1.xml) at
-`/org/nashaofu/XCap/Bridge`. The KWin adapter is the first implementation and installs as
-`xcap-bridge.service`. Its installer is included at `bridge/kwin/install.sh` in
-the XCap repository and GitHub release source archives. The crates.io package
-includes the client library and protocol files.
+A desktop backend owns `org.nashaofu.XCap.Bridge1` on the session D-Bus and
+exports the v1 interfaces at `/org/nashaofu/XCap/Bridge1`. The KWin adapter is
+the first implementation and is distributed with the XCap source tree.
+
+| D-Bus interface | Method | Input | Output |
+| --- | --- | --- | --- |
+| `org.nashaofu.XCap.Bridge1` | `GetCapabilities` | None | `as` capability names |
+| `org.nashaofu.XCap.Bridge1.Windows` | `List` | None | `s` window snapshot as JSON |
+| `org.nashaofu.XCap.Bridge1.Windows` | `Capture` | `s` window handle | `uuush` width, height, stride, format and file descriptor |
+
+The running service exposes these signatures through D-Bus introspection.
 
 ## Discovery and compatibility
 
@@ -46,8 +51,23 @@ The FD contains a completed, seekable regular file with exactly stride times
 height bytes from offset zero, at most 128 MiB. The file has no in-band header
 and stays readable through the recipient's FD after the backend closes its copy.
 
-Authorization policy is set by the backend. The current KWin installer enables
-session-wide access to window metadata and screenshots for clients that can
-reach the service. The installer registers the bridge executable with KDE
-ScreenShot2 permission. KWin scripting callbacks and Qt image formats are
-internal to the adapter.
+## KWin backend
+
+Run `./kwin-bridge/install.sh` from the XCap source tree in a Plasma Wayland
+session. The installer registers the same executable for the restricted
+`org_kde_plasma_window_management` Wayland protocol and the ScreenShot2 D-Bus
+interface. It rebuilds KDE's application cache and starts the user service.
+Re-run the installer to update the desktop entry when upgrading from a build
+that only registered ScreenShot2. Applications on the session D-Bus that can
+reach the service can request window metadata and screenshots.
+
+The backend requires window management protocol version 17 or later. KWin
+supplies the window list, application IDs, geometry, state and stacking order.
+When the logical geometry identifies a single output with the largest positive
+overlap, the backend reports that output's name. It returns `null` for an
+unknown output, including when the largest overlap is tied. When KWin does
+not expose the window management interface to the bridge, `Windows.List`
+returns `SnapshotFailed`.
+
+The backend uses the same KWin UUID for enumeration and ScreenShot2 capture.
+ScreenShot2 supplies physical pixels, which the backend converts to RGBA8.

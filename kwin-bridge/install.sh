@@ -6,7 +6,7 @@ data_home=${XDG_DATA_HOME:-"$HOME/.local/share"}
 install_dir="$data_home/xcap/bridge/kwin"
 unit_dir="$data_home/systemd/user"
 
-repo_dir=$(CDPATH= cd -- "$(dirname -- "$source_dir")/.." && pwd)
+repo_dir=$(CDPATH= cd -- "$source_dir/.." && pwd)
 build_dir="$repo_dir/target"
 cargo build --manifest-path "$repo_dir/Cargo.toml" --package xcap-kwin-bridge \
     --release --target-dir "$build_dir"

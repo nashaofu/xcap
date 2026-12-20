@@ -12,8 +12,8 @@ use crate::{XCapError, XCapResult};
 
 use super::wayland::window::{WaylandWindow, WindowSource, WindowState};
 
-const SERVICE: &str = "org.nashaofu.XCap.Bridge";
-const PATH: &str = "/org/nashaofu/XCap/Bridge";
+const SERVICE: &str = "org.nashaofu.XCap.Bridge1";
+const PATH: &str = "/org/nashaofu/XCap/Bridge1";
 const INTERFACE: &str = "org.nashaofu.XCap.Bridge1";
 const WINDOWS: &str = "org.nashaofu.XCap.Bridge1.Windows";
 

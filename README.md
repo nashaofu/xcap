@@ -294,14 +294,13 @@ To verify stop and restart in a graphical session, run `cargo test --lib linux_r
 
 The optional KWin bridge provides window enumeration and screenshots when native
 Wayland support is incomplete. The installer is available in the XCap repository
-and GitHub release source archives. The crates.io package provides the library
-and bridge protocol. From the root of the source tree, run:
+and GitHub release source archives. The crates.io package provides the client library. From the root of the source tree, run:
 
 ```sh
-./bridge/kwin/install.sh
+./kwin-bridge/install.sh
 ```
 
-While the bridge runs, applications on the session D-Bus can request window metadata and screenshots. Run `./bridge/kwin/disable.sh` to stop it and disable autostart, or `./bridge/kwin/uninstall.sh` to also remove its files and screenshot permission. [Bridge protocol](bridge/README.md)
+While the bridge runs, applications on the session D-Bus can request window metadata and screenshots. Run `./kwin-bridge/disable.sh` to stop it and disable autostart, or `./kwin-bridge/uninstall.sh` to also remove its files and screenshot permission. [Bridge protocol](kwin-bridge/README.md)
 
 ### GNOME Wayland integration
 

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "bridge/kwin"]
+members = [".", "kwin-bridge"]
 default-members = ["."]
 resolver = "3"
 
