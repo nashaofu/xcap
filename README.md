@@ -282,121 +282,40 @@ To request HDR recording, set `VideoRecorderOptions::default().dynamic_range(Dyn
 
 **Source compatibility.** Complete struct literals for `VideoRecorderOptions` and `Frame` now require `dynamic_range` and `hdr`, respectively. Use the options builder and `Frame::new` or `Frame::new_at` for SDR frames, or add the new fields to existing literals. Use `..` in destructuring patterns when you only need selected fields.
 
-On Wayland, window enumeration prefers `ext_foreign_toplevel_list_v1` when the
-compositor advertises the standard window capture protocols and shared memory.
-Otherwise, XCap tries `zwlr_foreign_toplevel_manager_v1` first. Both provide the window title
-and application ID. The wlr protocol and the COSMIC extension
-(`zcosmic_toplevel_info_v1` version 2 or later) also report activation,
-minimization, maximization and output membership. XCap resolves the current
-monitor when the compositor reports exactly one output and its monitor metadata
-is available. On COSMIC, window geometry uses logical units. Global position
-requires a single output and its logical origin. For a window spanning
-multiple outputs, XCap reports its size when all outputs report the same
-positive dimensions. Native Wayland window properties are snapshots.
-The optional [COSMIC compositor patch](patches/README.md) adds
-`zcosmic_toplevel_metadata_manager_v1` for native Wayland client PIDs and per-output
-window stacking order. XCap reports a stacking index for visible top-level
-windows in the active workspace of a single output. Higher values are closer
-to the front on that output.
-Unavailable properties return `XCapError::NotSupported`.
-When neither list protocol is available, see
-[GNOME Wayland integration](#gnome-wayland-integration) for native GNOME window enumeration.
-XWayland windows still use X11 when available.
+### Linux capture
 
-Native Wayland window capture uses the foreign toplevel capture source and
-image copy capture protocols with shared-memory buffers. This path requires a
-window enumerated through `ext_foreign_toplevel_list_v1` and a compositor that
-exposes both capture protocols. The image uses the capture buffer's pixel
-dimensions. A window may become unavailable after enumeration.
+- **Window enumeration and screenshots.** X11 also handles XWayland windows. Native Wayland support depends on the compositor's window-list and capture protocols. Window properties are snapshots, and unavailable properties return `XCapError::NotSupported`. See the [COSMIC patch](patches/README.md) for native client PIDs and stacking order, or the desktop integrations below.
+- **Monitor screenshots.** Pass monitor-relative coordinates to `capture_region` in the units returned by `Monitor::width()` and `height()`. Scaling can change the returned pixel dimensions. The Wayland screenshot portal fallback requires uniform desktop scaling. If a monitor disconnects or moves during capture, enumerate again and retry.
+- **Recording.** On Wayland, select the requested monitor in the portal. Restart reuses portal authorization and opens a new PipeWire stream. A restart timeout can leave the request pending, and `stop()` can cancel it. Dropping the receiver ends the session. After an X11 capture error, restore the display and call `start()` to reuse the receiver.
 
-On Wayland, X11 window-to-monitor lookup matches XRandR and native Wayland outputs
-by name when native outputs are available. Reporting a primary monitor also
-requires a matching XRandR output. If primary information is unavailable,
-`Monitor::is_primary()` returns `XCapError::NotSupported`.
+To verify stop and restart in a graphical session, run `cargo test --lib linux_recording_smoke -- --ignored`. On Wayland, select the first enumerated monitor.
 
-### Linux capture behavior
+### KDE Plasma 6 Wayland integration
 
-Pass monitor-relative coordinates to `capture_region` in the same units as
-`Monitor::width()` and `height()`. On scaled displays, the image can contain
-more pixels. The Wayland screenshot portal fallback assumes a uniformly scaled
-desktop canvas and rejects incompatible aspect ratios.
+The optional KWin bridge provides window enumeration and screenshots when native
+Wayland support is incomplete. The installer is available in the XCap repository
+and GitHub release source archives. The crates.io package provides the library
+and bridge protocol. From the root of the source tree, run:
 
-Wayland screenshots follow the selected output after a layout change.
-If it disconnects or moves during a desktop screenshot, enumerate the monitors
-again and retry. A compositor may not report which monitor is primary.
+```sh
+./bridge/kwin/install.sh
+```
 
-At X11 scales below 100%, each requested region includes every physical pixel
-it touches. Adjacent regions can share a pixel. For Wayland recording, each
-decoded RGBA frame and each temporary copy of a wrapped PipeWire buffer is
-limited to 160 MiB. This accommodates 8192 × 4320 video. The limit applies
-per allocation, so queued frames can use more memory in total.
-
-X11 capture errors disconnect the current receive loop. After restoring the
-display, call `start()` again to reuse the receiver. Dropping the receiver
-ends the Wayland recording session.
-
-Restarting a Wayland recorder creates a new PipeWire stream within the same
-portal session. A restart waits for the stream to become ready and for
-activation to succeed. A timeout leaves the request pending and `stop()` can
-cancel it. Empty video buffers produce opaque black frames. Corrupted buffers
-are discarded. An unsupported format or three consecutive invalid buffers end
-the session. Create a new recorder to recover.
-
-Run `cargo test --lib linux_recording_smoke -- --ignored` in a graphical
-session to verify stop and restart. On Wayland select the first enumerated
-monitor in the portal.
+While the bridge runs, applications on the session D-Bus can request window metadata and screenshots. Run `./bridge/kwin/disable.sh` to stop it and disable autostart, or `./bridge/kwin/uninstall.sh` to also remove its files and screenshot permission. [Bridge protocol](bridge/README.md)
 
 ### GNOME Wayland integration
 
-The optional `xcap@nashaofu` extension lets `Window::all()` enumerate
-native GNOME Wayland windows when the compositor does not expose a supported
-window-list protocol. The extension runs in GNOME Shell and provides window
-metadata and optional screenshots over the session D-Bus. Once the user
-installs and enables the extension, applications that depend on XCap can
-enumerate native windows through the existing API without extra setup.
-Window screenshots also require enabling **Allow window capture**. The extension
-source is in `gnome-extension/`.
-
-If your application needs native window enumeration on GNOME Shell 50, package
-the extension from the XCap repository root and distribute the ZIP to users:
+On GNOME Shell 50, the optional `xcap@nashaofu` extension provides native window enumeration and screenshots. Build the ZIP from the repository root and install it in the target user's graphical session:
 
 ```sh
 gnome-extensions pack --out-dir . gnome-extension
-```
-
-On the target machine, install the ZIP and enable the extension once in the
-user's graphical session:
-
-```sh
 gnome-extensions install xcap@nashaofu.shell-extension.zip
 gnome-extensions enable xcap@nashaofu
-gnome-extensions info xcap@nashaofu
 ```
 
-Check for `State: ACTIVE` with the desktop unlocked. If GNOME Shell does not
-recognize the extension after installation, sign out and back in before
-enabling it. To verify enumeration from a checkout, run `cargo run --example window`.
+If GNOME Shell does not recognize the extension after installation, sign out and back in. To enable screenshots, run `gnome-extensions prefs xcap@nashaofu` and turn on **Allow window capture**. This allows apps on the session D-Bus to capture windows by ID.
 
-The enumeration extension provides logical frame geometry and stacking order.
-XCap matches the frame to the monitor with the largest positive overlap.
-When the extension is inactive or absent and neither list protocol is available,
-XCap falls back to XWayland.
-
-For GNOME window screenshots, open the preferences for the same extension and
-turn on **Allow window capture**. It is off by default.
-
-```sh
-gnome-extensions prefs xcap@nashaofu
-```
-
-Turning on capture allows applications on the session D-Bus to capture window
-images by ID. `Window::capture_image()` captures the specified window without a
-picker or a focus change. Minimized or closed windows may be unavailable. Run
-`cargo run --example window_capture` to verify capture from a checkout.
-
-If you have an older installation, disable `xcap-windows@nashaofu` and
-`xcap-window-capture@nashaofu` if present before enabling `xcap@nashaofu`.
-When upgrading `xcap@nashaofu`, pass `--force` to `gnome-extensions install`.
+Disable the older `xcap-windows@nashaofu` and `xcap-window-capture@nashaofu` extensions if installed. For upgrades, add `--force` to `gnome-extensions install`.
 
 ## Linux System Requirements
 

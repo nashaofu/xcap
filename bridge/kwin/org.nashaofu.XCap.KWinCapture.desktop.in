@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=XCap KWin Bridge
+NoDisplay=true
+Exec="@BRIDGE_PATH@"
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2

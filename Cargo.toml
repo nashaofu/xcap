@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "bridge/kwin"]
+default-members = ["."]
+resolver = "3"
+
 [package]
 name = "xcap"
 version = "0.10.2"
@@ -125,6 +130,8 @@ pipewire = "0.10.1"
 pollster = "1.0.3"
 rand = "0.10.5"
 rustix = { version = "1.1.6", features = ["event", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 url = "2.5.9"
 wayland-backend = "0.3.17"
 wayland-client = "0.31.15"

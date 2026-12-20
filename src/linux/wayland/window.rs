@@ -47,7 +47,13 @@ pub(crate) struct WaylandWindow {
 #[derive(Clone, Debug)]
 pub(crate) enum WindowSource {
     ForeignToplevel,
-    Gnome { shell_owner: String },
+    Bridge {
+        handle: std::sync::Arc<crate::platform::bridge::WindowHandle>,
+        can_capture: bool,
+    },
+    Gnome {
+        shell_owner: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,6 +256,12 @@ impl WindowList {
 
     pub(super) fn uses_cosmic(&self) -> bool {
         self.cosmic_info.is_some()
+    }
+
+    pub(super) fn has_standard_handles(&self) -> bool {
+        self.entries.keys().all(|object| {
+            object.interface().name == ext_handle::ExtForeignToplevelHandleV1::interface().name
+        })
     }
 
     pub(super) fn capture_handle(

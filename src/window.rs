@@ -21,9 +21,10 @@ impl Window {
     /// capture is advertised. Otherwise it tries wlr-foreign-toplevel-management
     /// before ext-foreign-toplevel-list. With the standard list, XCap also uses
     /// COSMIC toplevel info v2 or later when available.
-    /// If neither protocol is available, XCap also checks the optional
-    /// `xcap@nashaofu` GNOME Shell extension for native windows.
-    /// XWayland windows are listed via X11 when available.
+    /// XCap can use the optional desktop bridge when native enumeration or
+    /// capture is unavailable. The KWin backend enumerates both native Wayland
+    /// and XWayland windows. XCap can also use the `xcap@nashaofu` GNOME Shell
+    /// extension or enumerate XWayland windows through X11.
     /// Native Wayland window properties are snapshots. Call this method again
     /// to refresh them. Properties unavailable through the protocol, including
     /// z order, return [`crate::XCapError::NotSupported`].
@@ -81,13 +82,15 @@ impl Window {
     }
     /// The window x coordinate.
     ///
-    /// On COSMIC Wayland and with the GNOME extension, this is a global logical coordinate.
+    /// On COSMIC Wayland, with the GNOME extension, and with the KWin bridge,
+    /// this is a global logical coordinate.
     pub fn x(&self) -> XCapResult<i32> {
         self.impl_window.x()
     }
     /// The window y coordinate.
     ///
-    /// On COSMIC Wayland and with the GNOME extension, this is a global logical coordinate.
+    /// On COSMIC Wayland, with the GNOME extension, and with the KWin bridge,
+    /// this is a global logical coordinate.
     pub fn y(&self) -> XCapResult<i32> {
         self.impl_window.y()
     }
@@ -96,7 +99,8 @@ impl Window {
     /// On COSMIC, the optional toplevel metadata extension reports
     /// stacking order within the active workspace of a single output.
     /// The GNOME extension reports a rank within its window list snapshot.
-    /// In both cases, higher values are closer to the front. Windows without a rank return
+    /// On KDE Plasma, the KWin bridge reports the compositor's stacking order.
+    /// Higher values are closer to the front. Windows without a rank return
     /// [`crate::XCapError::NotSupported`].
     pub fn z(&self) -> XCapResult<i32> {
         self.impl_window.z()
@@ -105,7 +109,7 @@ impl Window {
     ///
     /// On COSMIC Wayland, this is the width in logical units. For a window
     /// spanning multiple outputs, the reported dimensions must agree.
-    /// The GNOME extension reports the frame width in logical units.
+    /// The GNOME extension and KWin bridge report the frame width in logical units.
     pub fn width(&self) -> XCapResult<u32> {
         self.impl_window.width()
     }
@@ -113,7 +117,7 @@ impl Window {
     ///
     /// On COSMIC Wayland, this is the height in logical units. For a window
     /// spanning multiple outputs, the reported dimensions must agree.
-    /// The GNOME extension reports the frame height in logical units.
+    /// The GNOME extension and KWin bridge report the frame height in logical units.
     pub fn height(&self) -> XCapResult<u32> {
         self.impl_window.height()
     }
@@ -134,7 +138,7 @@ impl Window {
 impl Window {
     /// Capture an image of this window.
     ///
-    /// On Wayland, the compositor must expose the foreign toplevel capture
+    /// For native Wayland capture, the compositor must expose the foreign toplevel capture
     /// source and image copy capture protocols and offer a supported
     /// shared-memory format. The window must still be open in its enumeration
     /// session. The image size is in pixels.
@@ -152,6 +156,9 @@ impl Window {
     /// GDI copies the window's device context without asking the owner thread
     /// to repaint. A window that is obscured or has not painted may produce
     /// incomplete pixels.
+    ///
+    /// On KDE Plasma Wayland, KWin window capture requires the optional XCap
+    /// bridge with ScreenShot2 permission. The returned image uses physical pixels.
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
         self.impl_window.capture_image()
     }

@@ -1,0 +1,13 @@
+[Unit]
+Description=XCap desktop bridge for KWin
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.nashaofu.XCap.Bridge
+ExecStart="@BRIDGE_PATH@"
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

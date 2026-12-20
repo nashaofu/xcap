@@ -237,91 +237,37 @@ cargo run --example monitor_record_options -- --help
 
 ### Linux 采集行为
 
-`capture_region` 使用相对显示器原点的坐标，单位与 `Monitor::width()` 和
-`height()` 一致。启用缩放时，返回图像的像素数可能更多。Wayland 的 Portal
-截图回退按整个桌面等比缩放换算坐标，截图宽高比与桌面不匹配时会返回错误。
+- **窗口枚举和截图**。X11 也处理 XWayland 窗口。原生 Wayland 支持取决于合成器提供的窗口列表和截图协议。窗口属性是枚举时的快照，不可用的属性返回 `XCapError::NotSupported`。原生客户端 PID 和窗口层叠顺序见 [COSMIC 补丁](patches/README.md)，桌面环境接入方式见下文。
+- **显示器截图**。`capture_region` 的坐标相对于显示器，单位与 `Monitor::width()` 和 `height()` 一致。缩放可能改变返回图像的像素尺寸。Wayland 截图回退到 Portal 时要求桌面统一缩放。截图期间显示器断开或移动时，请重新枚举后重试。
+- **录屏**。在 Wayland Portal 中选择请求录制的显示器。重启会复用 Portal 授权并创建新的 PipeWire 流。重启超时后请求可能仍在处理，可调用 `stop()` 取消。丢弃接收端会结束 Wayland 录屏。X11 采集出错后，恢复显示器并调用 `start()` 即可复用接收端。
 
-Wayland 合成器公开标准窗口截图协议和共享内存时，窗口枚举优先使用
-`ext_foreign_toplevel_list_v1`。其他情况下优先使用 `zwlr_foreign_toplevel_manager_v1`。
-两种协议都提供窗口标题和应用 ID。wlr 协议和 COSMIC
-扩展（`zcosmic_toplevel_info_v1` 第 2 版及以上）还提供激活、最小化、最大化状态和
-窗口所在的输出。合成器恰好报告一个输出且能读取该输出的显示器信息时，
-`current_monitor()` 返回对应的显示器。COSMIC 的窗口位置和尺寸使用逻辑单位。
-全局位置需要唯一输出及其逻辑原点。窗口跨屏时，如果各输出都报告了相同的正数宽高，
-XCap 也会返回其尺寸。原生 Wayland 窗口属性是枚举时的快照。
-可选的 [COSMIC 合成器补丁](patches/README.md) 提供 `zcosmic_toplevel_metadata_manager_v1`，
-用于获取原生 Wayland 客户端 PID 和各输出的窗口层叠顺序。XCap 为单个输出的当前工作区内
-可见顶层窗口返回层叠序号，同一输出内数值越大越靠前。
-无法获取的属性返回 `XCapError::NotSupported`。合成器未公开这两种列表协议时，可通过
-[GNOME Wayland 接入](#gnome-wayland-接入)枚举 GNOME 原生窗口。X11 可用时，
-XWayland 窗口仍通过 X11 枚举。
+在图形会话中运行 `cargo test --lib linux_recording_smoke -- --ignored` 可验证停止和重启。在 Wayland 下请选择枚举到的第一台显示器。
 
-原生 Wayland 窗口截图使用窗口捕获源和图像复制捕获协议，帧数据通过共享内存传递。
-该路径要求窗口由 `ext_foreign_toplevel_list_v1` 枚举，并且合成器公开这两项捕获协议。
-截图尺寸以缓冲区像素为准。窗口在枚举后关闭时，截图会返回错误。
+### KDE Plasma 6 Wayland 接入
 
-Wayland 显示器位置变更后，截图会跟随原来的输出设备。如果显示器断开或在桌面截图期间
-发生移动，请重新枚举显示器后重试。部分合成器无法提供主显示器信息。
+原生 Wayland 窗口枚举或截图支持不足时，可安装 KWin 桥接服务。安装脚本随 XCap
+仓库和 GitHub Release 源码归档分发。crates.io 包提供库和桥接协议。
+请在源码根目录运行以下命令。
 
-X11 缩放低于 100% 时，截图会覆盖区域触及的所有物理像素，相邻区域可能共用像素。
-Wayland 录屏时，每帧 RGBA 数据和跨缓冲区边界的临时拷贝各自上限为 160 MiB，
-可容纳 8192 × 4320 的视频帧。队列中的多帧合计可能超过此上限。
+```sh
+./bridge/kwin/install.sh
+```
 
-X11 采集失败时，当前接收循环会收到断开错误。显示器恢复后可再次调用
-`start()` 并复用接收端。丢弃接收端会结束 Wayland 录屏会话。
-
-Wayland 录屏重启时会复用 Portal 授权并创建新的 PipeWire 流。
-重启会等待新流就绪并成功激活。超时后请求仍可能完成，可调用 `stop()` 取消。
-标记为空的视频缓冲区会生成不透明黑帧，损坏的缓冲区会被丢弃。
-遇到不支持的视频格式或连续三个无效缓冲区时，会话会结束。
-此时需要重新创建录屏器。
-
-在图形会话中运行 `cargo test --lib linux_recording_smoke -- --ignored`
-可验证停止和重启。在 Wayland 的 Portal 中请选择枚举到的第一台显示器。
+桥接服务运行时，会话 D-Bus 上的应用可以请求窗口信息和截图。运行 `./bridge/kwin/disable.sh` 可停止服务并取消自启动，运行 `./bridge/kwin/uninstall.sh` 还会移除已安装文件和截图权限。[桥接协议](bridge/README.md)
 
 ### GNOME Wayland 接入
 
-合成器未公开 XCap 支持的窗口列表协议时，可选的 `xcap@nashaofu` 扩展让
-`Window::all()` 枚举 GNOME 原生 Wayland 窗口。扩展在 GNOME Shell 中运行，通过会话
-D-Bus 提供窗口元数据和可选的截图功能。用户安装并启用扩展后，依赖 XCap 的应用可直接通过
-现有 API 枚举原生窗口，无需额外配置。窗口截图还需开启 **Allow window capture**。
-扩展源码位于 `gnome-extension/`。
-
-如果你的应用需要在 GNOME Shell 50 上枚举原生窗口，可以在 XCap 仓库根目录打包扩展，
-再把 ZIP 随应用交付：
+在 GNOME Shell 50 上，可安装 `xcap@nashaofu` 扩展来枚举和截取原生窗口。先在仓库根目录打包，再到目标用户的图形会话中安装并启用：
 
 ```sh
 gnome-extensions pack --out-dir . gnome-extension
-```
-
-在目标机器的用户图形会话中，安装并启用一次：
-
-```sh
 gnome-extensions install xcap@nashaofu.shell-extension.zip
 gnome-extensions enable xcap@nashaofu
-gnome-extensions info xcap@nashaofu
 ```
 
-在桌面解锁时确认状态为 `ACTIVE`。如果安装后 Shell 未识别扩展，请注销并重新登录，
-再启用扩展。使用仓库源码验证时，可运行 `cargo run --example window`。
+如果安装后 GNOME Shell 未识别扩展，请注销并重新登录。窗口截图需要运行 `gnome-extensions prefs xcap@nashaofu` 并开启 **Allow window capture**。开启后，会话 D-Bus 上的应用可以按窗口 ID 截图。
 
-枚举扩展提供窗口的逻辑坐标、尺寸和层叠顺序。XCap 以窗口边框和各显示器的逻辑重叠面积
-判断所在显示器。两种列表协议都不可用且枚举扩展未安装或未运行时，XCap 回退到 XWayland。
-
-在 GNOME 下截取窗口时，打开同一个扩展的设置，开启 **Allow window capture**。
-截图开关默认关闭。
-
-```sh
-gnome-extensions prefs xcap@nashaofu
-```
-
-开启后，会话 D-Bus 上的应用可以按窗口 ID 截图。`Window::capture_image()` 直接截取指定的窗口，
-无需选窗或切换焦点。已最小化或关闭的窗口可能无法截图。可以运行
-`cargo run --example window_capture` 验证。
-
-如果安装过旧版，请先停用已安装的 `xcap-windows@nashaofu` 和
-`xcap-window-capture@nashaofu`，再用上面的命令安装并启用 `xcap@nashaofu`。
-升级 `xcap@nashaofu` 时，给 `gnome-extensions install` 加上 `--force`。
+若装过旧版扩展，请停用 `xcap-windows@nashaofu` 和 `xcap-window-capture@nashaofu`。升级时给 `gnome-extensions install` 加上 `--force`。
 
 ## Linux 系统要求
 

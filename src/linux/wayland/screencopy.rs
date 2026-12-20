@@ -178,7 +178,7 @@ fn with_session<T>(f: impl FnOnce(&mut Session) -> XCapResult<T>) -> XCapResult<
 // socket instead shares its existing session with monitor enumeration and capture.
 static WINDOW_SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-pub(crate) fn windows() -> XCapResult<Vec<WaylandWindow>> {
+pub(crate) fn windows() -> XCapResult<(Vec<WaylandWindow>, bool)> {
     if let Some(session) = inherited_session()?.as_mut() {
         return session.windows();
     }
@@ -212,7 +212,7 @@ impl Session {
         })
     }
 
-    fn windows(&mut self) -> XCapResult<Vec<WaylandWindow>> {
+    fn windows(&mut self) -> XCapResult<(Vec<WaylandWindow>, bool)> {
         self.deadline = Instant::now() + Duration::from_secs(10);
         self.state.failure = None;
         self.sync()?;
@@ -244,7 +244,11 @@ impl Session {
         if self.state.windows.request_metadata(&self.queue.handle()) {
             self.sync()?;
         }
-        self.state.windows.snapshot(&self.state.outputs)
+        let windows = self.state.windows.snapshot(&self.state.outputs)?;
+        let can_capture = self.state.shm.is_some()
+            && self.state.image_copy.supports_windows()
+            && self.state.windows.has_standard_handles();
+        Ok((windows, can_capture))
     }
 
     fn refresh(&mut self) -> XCapResult<()> {

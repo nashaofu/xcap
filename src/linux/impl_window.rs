@@ -3,6 +3,7 @@ use image::RgbaImage;
 use crate::{XCapError, XCapResult};
 
 use super::{
+    bridge,
     impl_monitor::ImplMonitor,
     wayland::{
         self, gnome, screencopy,
@@ -20,10 +21,23 @@ pub(crate) enum ImplWindow {
 impl ImplWindow {
     pub fn all() -> XCapResult<Vec<Self>> {
         if wayland::is_session() {
-            match screencopy::windows() {
-                Ok(windows) => return Ok(windows.into_iter().map(Self::Wayland).collect()),
-                Err(XCapError::NotSupported) => {}
+            let native = match screencopy::windows() {
+                Ok((windows, true)) => return Ok(windows.into_iter().map(Self::Wayland).collect()),
+                Ok((windows, false)) => Some(windows),
+                Err(XCapError::NotSupported) => None,
                 Err(error) => return Err(error),
+            };
+            match bridge::windows() {
+                Ok((windows, can_capture)) if can_capture || native.is_none() => {
+                    return Ok(windows.into_iter().map(Self::Wayland).collect());
+                }
+                Ok(_) | Err(XCapError::NotSupported) => {}
+                Err(error) => log::debug!("Desktop bridge unavailable: {error}"),
+            }
+            // A bridge that can capture supplies its own handles. Native window
+            // handles have no portable association with bridge handles.
+            if let Some(windows) = native {
+                return Ok(windows.into_iter().map(Self::Wayland).collect());
             }
             match gnome::windows() {
                 Ok(mut windows) => {
@@ -38,7 +52,7 @@ impl ImplWindow {
                         .chain(x11.into_iter().flatten().map(Self::X11))
                         .collect());
                 }
-                Err(error) => log::debug!("GNOME window enumeration unavailable: {error}"),
+                Err(error) => log::debug!("Desktop window enumeration unavailable: {error}"),
             }
         }
         Ok(X11Window::all()?.into_iter().map(Self::X11).collect())
@@ -161,6 +175,16 @@ impl ImplWindow {
         match self {
             Self::X11(window) => window.capture_image(),
             Self::Wayland(window) => match &window.source {
+                WindowSource::Bridge {
+                    handle,
+                    can_capture,
+                } => {
+                    if *can_capture {
+                        bridge::capture(handle)
+                    } else {
+                        Err(XCapError::NotSupported)
+                    }
+                }
                 WindowSource::ForeignToplevel => screencopy::capture_window(window.id),
                 WindowSource::Gnome { shell_owner } => {
                     gnome::capture_window(shell_owner, window.id)
