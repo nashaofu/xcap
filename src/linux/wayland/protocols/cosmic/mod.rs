@@ -1,4 +1,4 @@
-// Protocol XML from https://github.com/pop-os/cosmic-protocols/tree/7410f60f26c711ee4b69e42453cb913fbfeb1922/unstable
+// Workspace and toplevel info XML from https://github.com/pop-os/cosmic-protocols/tree/7410f60f26c711ee4b69e42453cb913fbfeb1922/unstable
 #![allow(dead_code, unused_imports, clippy::all)]
 
 mod workspace {
@@ -8,17 +8,17 @@ mod workspace {
     pub mod __interfaces {
         use wayland_client::protocol::__interfaces::*;
         wayland_scanner::generate_interfaces!(
-            "src/linux/wayland/protocols/cosmic-workspace-unstable-v1.xml"
+            "src/linux/wayland/protocols/cosmic/cosmic-workspace-unstable-v1.xml"
         );
     }
 
     use self::__interfaces::*;
     wayland_scanner::generate_client_code!(
-        "src/linux/wayland/protocols/cosmic-workspace-unstable-v1.xml"
+        "src/linux/wayland/protocols/cosmic/cosmic-workspace-unstable-v1.xml"
     );
 }
 
-pub(super) mod toplevel {
+pub(in super::super) mod toplevel {
     use super::workspace::*;
     use wayland_client;
     use wayland_client::protocol::*;
@@ -32,44 +32,30 @@ pub(super) mod toplevel {
             workspace::v1::client::__interfaces::*,
         };
         wayland_scanner::generate_interfaces!(
-            "src/linux/wayland/protocols/cosmic-toplevel-info-unstable-v1.xml"
+            "src/linux/wayland/protocols/cosmic/cosmic-toplevel-info-unstable-v1.xml"
         );
     }
 
     use self::__interfaces::*;
     wayland_scanner::generate_client_code!(
-        "src/linux/wayland/protocols/cosmic-toplevel-info-unstable-v1.xml"
+        "src/linux/wayland/protocols/cosmic/cosmic-toplevel-info-unstable-v1.xml"
     );
 }
 
-pub(super) mod metadata {
-    use wayland_client;
-
-    pub mod __interfaces {
-        wayland_scanner::generate_interfaces!(
-            "src/linux/wayland/protocols/xcap-cosmic-window-metadata-v1.xml"
-        );
-    }
-
-    use self::__interfaces::*;
-    wayland_scanner::generate_client_code!(
-        "src/linux/wayland/protocols/xcap-cosmic-window-metadata-v1.xml"
-    );
-}
-
-pub(super) mod toplevel_metadata {
+// The compositor exposes this protocol through patches/cosmic-comp-toplevel-metadata.patch.
+pub(in super::super) mod toplevel_metadata {
     use wayland_client;
     use wayland_client::protocol::*;
 
     pub mod __interfaces {
         use wayland_client::protocol::__interfaces::*;
         wayland_scanner::generate_interfaces!(
-            "src/linux/wayland/protocols/cosmic-toplevel-metadata-unstable-v1.xml"
+            "src/linux/wayland/protocols/cosmic/cosmic-toplevel-metadata-unstable-v1.xml"
         );
     }
 
     use self::__interfaces::*;
     wayland_scanner::generate_client_code!(
-        "src/linux/wayland/protocols/cosmic-toplevel-metadata-unstable-v1.xml"
+        "src/linux/wayland/protocols/cosmic/cosmic-toplevel-metadata-unstable-v1.xml"
     );
 }

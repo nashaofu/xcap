@@ -18,16 +18,14 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 use crate::{XCapError, XCapResult};
 
 use super::{
-    cosmic::metadata::{
-        xcap_cosmic_window_metadata_manager_v1::XcapCosmicWindowMetadataManagerV1,
-        xcap_cosmic_window_metadata_snapshot_v1 as metadata_snapshot,
-    },
-    cosmic::toplevel::{
-        zcosmic_toplevel_handle_v1 as cosmic_handle, zcosmic_toplevel_info_v1 as cosmic_info,
-    },
-    cosmic::toplevel_metadata::{
-        zcosmic_toplevel_metadata_manager_v1::{Property, ZcosmicToplevelMetadataManagerV1},
-        zcosmic_toplevel_metadata_snapshot_v1 as toplevel_metadata,
+    protocols::cosmic::{
+        toplevel::{
+            zcosmic_toplevel_handle_v1 as cosmic_handle, zcosmic_toplevel_info_v1 as cosmic_info,
+        },
+        toplevel_metadata::{
+            zcosmic_toplevel_metadata_manager_v1::{Property, ZcosmicToplevelMetadataManagerV1},
+            zcosmic_toplevel_metadata_snapshot_v1 as toplevel_metadata,
+        },
     },
     screencopy::{Output, State},
 };
@@ -35,6 +33,7 @@ use super::{
 #[derive(Clone, Debug)]
 pub(crate) struct WaylandWindow {
     pub id: u32,
+    pub source: WindowSource,
     pub title: String,
     pub app_id: String,
     pub state: Option<WindowState>,
@@ -43,6 +42,12 @@ pub(crate) struct WaylandWindow {
     pub size: Option<(u32, u32)>,
     pub pid: Option<u32>,
     pub z: Option<i32>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum WindowSource {
+    ForeignToplevel,
+    Gnome { shell_owner: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,12 +124,10 @@ pub(super) struct WindowList {
     wlr_global: Option<u32>,
     cosmic_global: Option<(u32, u32)>,
     cosmic_info: Option<cosmic_info::ZcosmicToplevelInfoV1>,
-    metadata_global: Option<(u32, u32)>,
-    metadata_manager: Option<XcapCosmicWindowMetadataManagerV1>,
     toplevel_metadata_global: Option<u32>,
     toplevel_metadata_manager: Option<ZcosmicToplevelMetadataManagerV1>,
     metadata_snapshot: Option<ObjectId>,
-    metadata: HashMap<String, (u32, i32)>,
+    process_ids: HashMap<String, u32>,
     stacking_order: HashMap<String, HashMap<u32, i32>>,
     pub(super) cosmic_requests_pending: bool,
     active: bool,
@@ -143,9 +146,6 @@ impl WindowList {
             "zcosmic_toplevel_info_v1" if version >= 2 => {
                 self.cosmic_global = Some((name, version.min(3)));
             }
-            "xcap_cosmic_window_metadata_manager_v1" => {
-                self.metadata_global = Some((name, version.min(2)));
-            }
             "zcosmic_toplevel_metadata_manager_v1" => {
                 self.toplevel_metadata_global = Some(name);
             }
@@ -163,24 +163,13 @@ impl WindowList {
         if self.cosmic_global.is_some_and(|(global, _)| global == name) {
             self.cosmic_global = None;
         }
-        if self
-            .metadata_global
-            .is_some_and(|(global, _)| global == name)
-        {
-            self.metadata_global = None;
-            self.metadata_manager = None;
-            if self.toplevel_metadata_manager.is_none() {
-                self.metadata_snapshot = None;
-                self.metadata.clear();
-            }
-        }
         if self.toplevel_metadata_global == Some(name) {
             self.toplevel_metadata_global = None;
             if let Some(manager) = self.toplevel_metadata_manager.take() {
                 manager.destroy();
             }
             self.metadata_snapshot = None;
-            self.metadata.clear();
+            self.process_ids.clear();
             self.stacking_order.clear();
         }
     }
@@ -208,9 +197,6 @@ impl WindowList {
             Some(ToplevelList::Standard(name)) => {
                 if let Some(global) = self.toplevel_metadata_global {
                     self.toplevel_metadata_manager = Some(registry.bind(global, 1, queue, ()));
-                }
-                if let Some((global, version)) = self.metadata_global {
-                    self.metadata_manager = Some(registry.bind(global, version, queue, ()));
                 }
                 if self.cosmic_info.is_none()
                     && let Some((name, version)) = self.cosmic_global
@@ -243,6 +229,7 @@ impl WindowList {
             WindowEntry {
                 pending: WaylandWindow {
                     id,
+                    source: WindowSource::ForeignToplevel,
                     title: String::new(),
                     app_id: String::new(),
                     state: None,
@@ -286,19 +273,13 @@ impl WindowList {
     }
 
     pub(super) fn request_metadata(&mut self, queue: &QueueHandle<State>) -> bool {
-        self.metadata.clear();
+        self.process_ids.clear();
         self.stacking_order.clear();
-        self.metadata_snapshot = if let Some(manager) = &self.toplevel_metadata_manager {
-            Some(
-                manager
-                    .get_snapshot(Property::ProcessId | Property::StackingOrder, queue, ())
-                    .id(),
-            )
-        } else {
-            self.metadata_manager
-                .as_ref()
-                .map(|manager| manager.get_snapshot(queue, ()).id())
-        };
+        self.metadata_snapshot = self.toplevel_metadata_manager.as_ref().map(|manager| {
+            manager
+                .get_snapshot(Property::ProcessId | Property::StackingOrder, queue, ())
+                .id()
+        });
         self.metadata_snapshot.is_some()
     }
 
@@ -325,9 +306,8 @@ impl WindowList {
             .filter_map(|entry| {
                 let mut window = entry.committed.clone()?;
                 if let Some(id) = &entry.identifier {
-                    if let Some(&(pid, z)) = self.metadata.get(id) {
+                    if let Some(&pid) = self.process_ids.get(id) {
                         window.pid = (pid != 0).then_some(pid);
-                        window.z = (z >= 0).then_some(z);
                     }
                     if let Some(rank) = window
                         .monitor_id
@@ -456,7 +436,6 @@ impl Dispatch<ext_handle::ExtForeignToplevelHandleV1, ()> for State {
     }
 }
 
-delegate_noop!(State: ignore XcapCosmicWindowMetadataManagerV1);
 delegate_noop!(State: ignore ZcosmicToplevelMetadataManagerV1);
 
 impl Dispatch<toplevel_metadata::ZcosmicToplevelMetadataSnapshotV1, ()> for State {
@@ -476,7 +455,7 @@ impl Dispatch<toplevel_metadata::ZcosmicToplevelMetadataSnapshotV1, ()> for Stat
         }
         match event {
             toplevel_metadata::Event::ProcessId { identifier, pid } => {
-                state.windows.metadata.insert(identifier, (pid, -1));
+                state.windows.process_ids.insert(identifier, pid);
             }
             toplevel_metadata::Event::StackingOrder {
                 identifier,
@@ -498,40 +477,6 @@ impl Dispatch<toplevel_metadata::ZcosmicToplevelMetadataSnapshotV1, ()> for Stat
                 }
             }
             _ => {}
-        }
-    }
-}
-
-impl Dispatch<metadata_snapshot::XcapCosmicWindowMetadataSnapshotV1, ()> for State {
-    fn event(
-        state: &mut Self,
-        snapshot: &metadata_snapshot::XcapCosmicWindowMetadataSnapshotV1,
-        event: metadata_snapshot::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if matches!(event, metadata_snapshot::Event::Done) {
-            snapshot.destroy();
-        }
-        if state.windows.metadata_snapshot.as_ref() == Some(&snapshot.id())
-            && let metadata_snapshot::Event::Window {
-                identifier,
-                pid,
-                stack_index,
-            } = event
-        {
-            state.windows.metadata.insert(
-                identifier,
-                (
-                    pid,
-                    if snapshot.version() >= 2 {
-                        stack_index
-                    } else {
-                        -1
-                    },
-                ),
-            );
         }
     }
 }
@@ -725,12 +670,17 @@ mod tests {
         let entry = list.entries.get_mut(&object).unwrap();
         entry.pending.title = "Example".into();
         entry.identifier = Some("window-one".into());
+        entry.pending.monitor_id = Some(7);
         entry.commit(&[]);
-        list.metadata.insert("other-window".into(), (650, 0));
+        list.process_ids.insert("other-window".into(), 650);
+        list.stacking_order
+            .insert("other-window".into(), HashMap::from([(7, 0)]));
         let window = list.snapshot(&[]).unwrap().pop().unwrap();
         assert_eq!((window.pid, window.z), (None, None));
 
-        list.metadata.insert("window-one".into(), (819, 1));
+        list.process_ids.insert("window-one".into(), 819);
+        list.stacking_order
+            .insert("window-one".into(), HashMap::from([(7, 1), (8, 2)]));
         let window = list.snapshot(&[]).unwrap().pop().unwrap();
         assert_eq!((window.pid, window.z), (Some(819), Some(1)));
     }

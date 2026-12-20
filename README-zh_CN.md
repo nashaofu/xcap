@@ -184,58 +184,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 -   窗口截图
 
+在应用项目中运行 `cargo add xcap` 添加依赖。如果要试用本地 XCap 源码中的改动，
+可以在 `Cargo.toml` 中使用路径依赖，例如 `xcap = { path = "../xcap" }`。
+
+用 `Window::all()` 枚举窗口，再调用每个目标窗口的 `capture_image()`。
+遇到单个窗口返回 `NotSupported` 时可继续处理其他窗口。GNOME 扩展的安装方式和截图限制
+见 [GNOME Wayland 接入](#gnome-wayland-接入)。
+
 ```rust
-use fs_extra::dir;
-use std::time::Instant;
-use xcap::Window;
+use xcap::{Window, XCapError};
 
-fn normalized(filename: &str) -> String {
-    filename.replace(['|', '\\', ':', '/'], "")
-}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    for (index, window) in Window::all()?.into_iter().enumerate() {
+        println!("{index}: {}", window.title().unwrap_or_default());
 
-fn main() {
-    let start = Instant::now();
-    let windows = Window::all().unwrap();
-
-    dir::create_all("target/windows", true).unwrap();
-
-    let mut i = 0;
-    for window in windows {
-        // 最小化的窗口不能截屏
-        if window.is_minimized().unwrap() {
-            continue;
+        match window.capture_image() {
+            Ok(image) => image.save(format!("window-{index}.png"))?,
+            Err(XCapError::NotSupported) => {
+                eprintln!("窗口 {index} 无法截图");
+            }
+            Err(error) => eprintln!("窗口 {index} 截图失败：{error}"),
         }
-
-        println!(
-            "Window: {:?} {:?} {:?}",
-            window.title().unwrap(),
-            (
-                window.x().unwrap(),
-                window.y().unwrap(),
-                window.width().unwrap(),
-                window.height().unwrap()
-            ),
-            (
-                window.is_minimized().unwrap(),
-                window.is_maximized().unwrap()
-            )
-        );
-
-        let image = window.capture_image().unwrap();
-        image
-            .save(format!(
-                "target/windows/window-{}-{}.png",
-                i,
-                normalized(&window.title().unwrap())
-            ))
-            .unwrap();
-
-        i += 1;
     }
-
-    println!("运行耗时: {:?}", start.elapsed());
+    Ok(())
 }
-
 ```
 
 更多例子见 [examples](./examples)。在 Linux 和 macOS 上运行
@@ -276,12 +248,13 @@ Wayland 合成器公开标准窗口截图协议和共享内存时，窗口枚举
 窗口所在的输出。合成器恰好报告一个输出且能读取该输出的显示器信息时，
 `current_monitor()` 返回对应的显示器。COSMIC 的窗口位置和尺寸使用逻辑单位。
 全局位置需要唯一输出及其逻辑原点。窗口跨屏时，如果各输出都报告了相同的正数宽高，
-XCap 也会返回其尺寸。原生 Wayland 窗口属性是枚举时的快照。支持
-`zcosmic_toplevel_metadata_manager_v1` 扩展的 COSMIC 构建也提供原生 Wayland 客户端
-PID 和各输出的窗口层叠顺序。XCap 为单个输出的当前工作区内可见顶层窗口返回层叠序号，
-同一输出内数值越大越靠前。XCap 也支持此前本地元数据协议的第 2 版。
-无法获取的属性返回 `XCapError::NotSupported`。合成器未公开这两种列表协议时，
-仅通过 XWayland 枚举窗口。
+XCap 也会返回其尺寸。原生 Wayland 窗口属性是枚举时的快照。
+可选的 [COSMIC 合成器补丁](patches/README.md) 提供 `zcosmic_toplevel_metadata_manager_v1`，
+用于获取原生 Wayland 客户端 PID 和各输出的窗口层叠顺序。XCap 为单个输出的当前工作区内
+可见顶层窗口返回层叠序号，同一输出内数值越大越靠前。
+无法获取的属性返回 `XCapError::NotSupported`。合成器未公开这两种列表协议时，可通过
+[GNOME Wayland 接入](#gnome-wayland-接入)枚举 GNOME 原生窗口。X11 可用时，
+XWayland 窗口仍通过 X11 枚举。
 
 原生 Wayland 窗口截图使用窗口捕获源和图像复制捕获协议，帧数据通过共享内存传递。
 该路径要求窗口由 `ext_foreign_toplevel_list_v1` 枚举，并且合成器公开这两项捕获协议。
@@ -305,6 +278,50 @@ Wayland 录屏重启时会复用 Portal 授权并创建新的 PipeWire 流。
 
 在图形会话中运行 `cargo test --lib linux_recording_smoke -- --ignored`
 可验证停止和重启。在 Wayland 的 Portal 中请选择枚举到的第一台显示器。
+
+### GNOME Wayland 接入
+
+合成器未公开 XCap 支持的窗口列表协议时，可选的 `xcap@nashaofu` 扩展让
+`Window::all()` 枚举 GNOME 原生 Wayland 窗口。扩展在 GNOME Shell 中运行，通过会话
+D-Bus 提供窗口元数据和可选的截图功能。用户安装并启用扩展后，依赖 XCap 的应用可直接通过
+现有 API 枚举原生窗口，无需额外配置。窗口截图还需开启 **Allow window capture**。
+扩展源码位于 `gnome-extension/`。
+
+如果你的应用需要在 GNOME Shell 50 上枚举原生窗口，可以在 XCap 仓库根目录打包扩展，
+再把 ZIP 随应用交付：
+
+```sh
+gnome-extensions pack --out-dir . gnome-extension
+```
+
+在目标机器的用户图形会话中，安装并启用一次：
+
+```sh
+gnome-extensions install xcap@nashaofu.shell-extension.zip
+gnome-extensions enable xcap@nashaofu
+gnome-extensions info xcap@nashaofu
+```
+
+在桌面解锁时确认状态为 `ACTIVE`。如果安装后 Shell 未识别扩展，请注销并重新登录，
+再启用扩展。使用仓库源码验证时，可运行 `cargo run --example window`。
+
+枚举扩展提供窗口的逻辑坐标、尺寸和层叠顺序。XCap 以窗口边框和各显示器的逻辑重叠面积
+判断所在显示器。两种列表协议都不可用且枚举扩展未安装或未运行时，XCap 回退到 XWayland。
+
+在 GNOME 下截取窗口时，打开同一个扩展的设置，开启 **Allow window capture**。
+截图开关默认关闭。
+
+```sh
+gnome-extensions prefs xcap@nashaofu
+```
+
+开启后，会话 D-Bus 上的应用可以按窗口 ID 截图。`Window::capture_image()` 直接截取指定的窗口，
+无需选窗或切换焦点。已最小化或关闭的窗口可能无法截图。可以运行
+`cargo run --example window_capture` 验证。
+
+如果安装过旧版，请先停用已安装的 `xcap-windows@nashaofu` 和
+`xcap-window-capture@nashaofu`，再用上面的命令安装并启用 `xcap@nashaofu`。
+升级 `xcap@nashaofu` 时，给 `gnome-extensions install` 加上 `--force`。
 
 ## Linux 系统要求
 

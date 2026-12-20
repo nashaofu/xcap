@@ -219,58 +219,32 @@ Windows); frame dimensions are always physical pixels.
 
 -   Window Capture
 
+Add XCap to your application with `cargo add xcap`. To try changes from a local
+XCap checkout, use a path dependency such as `xcap = { path = "../xcap" }` in
+`Cargo.toml`.
+
+Use `Window::all()` to enumerate windows and `capture_image()` to capture each
+target. Handle `NotSupported` for individual windows so a window that cannot be
+captured does not interrupt the rest. See [GNOME Wayland integration](#gnome-wayland-integration)
+for the optional extension and its capture limitations.
+
 ```rust
-use fs_extra::dir;
-use std::time::Instant;
-use xcap::Window;
+use xcap::{Window, XCapError};
 
-fn normalized(filename: &str) -> String {
-    filename.replace(['|', '\\', ':', '/'], "")
-}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    for (index, window) in Window::all()?.into_iter().enumerate() {
+        println!("{index}: {}", window.title().unwrap_or_default());
 
-fn main() {
-    let start = Instant::now();
-    let windows = Window::all().unwrap();
-
-    dir::create_all("target/windows", true).unwrap();
-
-    let mut i = 0;
-    for window in windows {
-        // 最小化的窗口不能截屏
-        if window.is_minimized().unwrap() {
-            continue;
+        match window.capture_image() {
+            Ok(image) => image.save(format!("window-{index}.png"))?,
+            Err(XCapError::NotSupported) => {
+                eprintln!("Window {index}: capture is unavailable");
+            }
+            Err(error) => eprintln!("Window {index}: {error}"),
         }
-
-        println!(
-            "Window: {:?} {:?} {:?}",
-            window.title().unwrap(),
-            (
-                window.x().unwrap(),
-                window.y().unwrap(),
-                window.width().unwrap(),
-                window.height().unwrap()
-            ),
-            (
-                window.is_minimized().unwrap(),
-                window.is_maximized().unwrap()
-            )
-        );
-
-        let image = window.capture_image().unwrap();
-        image
-            .save(format!(
-                "target/windows/window-{}-{}.png",
-                i,
-                normalized(&window.title().unwrap())
-            ))
-            .unwrap();
-
-        i += 1;
     }
-
-    println!("运行耗时: {:?}", start.elapsed());
+    Ok(())
 }
-
 ```
 
 Run the [examples](./examples) from a graphical session with capture permission.
@@ -318,15 +292,16 @@ monitor when the compositor reports exactly one output and its monitor metadata
 is available. On COSMIC, window geometry uses logical units. Global position
 requires a single output and its logical origin. For a window spanning
 multiple outputs, XCap reports its size when all outputs report the same
-positive dimensions. Native Wayland
-window properties are snapshots. A COSMIC build with the
-`zcosmic_toplevel_metadata_manager_v1` extension also provides the native
-Wayland client's PID and each output's window stacking order. XCap reports a
-stacking index for visible top-level windows in the active workspace of a
-single output. Higher values are closer to the front on that output.
-XCap also supports version 2 of the earlier local metadata protocol.
+positive dimensions. Native Wayland window properties are snapshots.
+The optional [COSMIC compositor patch](patches/README.md) adds
+`zcosmic_toplevel_metadata_manager_v1` for native Wayland client PIDs and per-output
+window stacking order. XCap reports a stacking index for visible top-level
+windows in the active workspace of a single output. Higher values are closer
+to the front on that output.
 Unavailable properties return `XCapError::NotSupported`.
-When neither list protocol is available, enumeration uses the XWayland window list.
+When neither list protocol is available, see
+[GNOME Wayland integration](#gnome-wayland-integration) for native GNOME window enumeration.
+XWayland windows still use X11 when available.
 
 Native Wayland window capture uses the foreign toplevel capture source and
 image copy capture protocols with shared-memory buffers. This path requires a
@@ -370,6 +345,58 @@ the session. Create a new recorder to recover.
 Run `cargo test --lib linux_recording_smoke -- --ignored` in a graphical
 session to verify stop and restart. On Wayland select the first enumerated
 monitor in the portal.
+
+### GNOME Wayland integration
+
+The optional `xcap@nashaofu` extension lets `Window::all()` enumerate
+native GNOME Wayland windows when the compositor does not expose a supported
+window-list protocol. The extension runs in GNOME Shell and provides window
+metadata and optional screenshots over the session D-Bus. Once the user
+installs and enables the extension, applications that depend on XCap can
+enumerate native windows through the existing API without extra setup.
+Window screenshots also require enabling **Allow window capture**. The extension
+source is in `gnome-extension/`.
+
+If your application needs native window enumeration on GNOME Shell 50, package
+the extension from the XCap repository root and distribute the ZIP to users:
+
+```sh
+gnome-extensions pack --out-dir . gnome-extension
+```
+
+On the target machine, install the ZIP and enable the extension once in the
+user's graphical session:
+
+```sh
+gnome-extensions install xcap@nashaofu.shell-extension.zip
+gnome-extensions enable xcap@nashaofu
+gnome-extensions info xcap@nashaofu
+```
+
+Check for `State: ACTIVE` with the desktop unlocked. If GNOME Shell does not
+recognize the extension after installation, sign out and back in before
+enabling it. To verify enumeration from a checkout, run `cargo run --example window`.
+
+The enumeration extension provides logical frame geometry and stacking order.
+XCap matches the frame to the monitor with the largest positive overlap.
+When the extension is inactive or absent and neither list protocol is available,
+XCap falls back to XWayland.
+
+For GNOME window screenshots, open the preferences for the same extension and
+turn on **Allow window capture**. It is off by default.
+
+```sh
+gnome-extensions prefs xcap@nashaofu
+```
+
+Turning on capture allows applications on the session D-Bus to capture window
+images by ID. `Window::capture_image()` captures the specified window without a
+picker or a focus change. Minimized or closed windows may be unavailable. Run
+`cargo run --example window_capture` to verify capture from a checkout.
+
+If you have an older installation, disable `xcap-windows@nashaofu` and
+`xcap-window-capture@nashaofu` if present before enabling `xcap@nashaofu`.
+When upgrading `xcap@nashaofu`, pass `--force` to `gnome-extensions install`.
 
 ## Linux System Requirements
 

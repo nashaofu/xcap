@@ -5,7 +5,7 @@ use xcb::{Connection, randr::Output, x::Window};
 use super::{
     capture::capture_on,
     connection::{get_xcb_connection_and_index, monitor_info},
-    monitor::XorgMonitor,
+    monitor::X11Monitor,
 };
 use crate::{
     FrameReceiver, XCapError, XCapResult,
@@ -55,10 +55,10 @@ impl Drop for Recorder {
 }
 
 #[derive(Debug, Clone)]
-pub struct XorgVideoRecorder(Arc<Recorder>);
+pub struct X11VideoRecorder(Arc<Recorder>);
 
-impl XorgVideoRecorder {
-    pub(crate) fn new(monitor: XorgMonitor) -> XCapResult<(Self, FrameReceiver)> {
+impl X11VideoRecorder {
+    pub(crate) fn new(monitor: X11Monitor) -> XCapResult<(Self, FrameReceiver)> {
         let output = monitor.output;
         let mut capture: Option<Capture> = None;
         Self::spawn(move || {
@@ -88,7 +88,7 @@ impl XorgVideoRecorder {
                         thread::sleep(Duration::from_millis(1));
                     }
                     Err(error) => {
-                        log::error!("Failed to capture Xorg frame: {error}");
+                        log::error!("Failed to capture X11 frame: {error}");
                         delivery.fail_running_generation(generation);
                     }
                 }
@@ -102,7 +102,7 @@ impl XorgVideoRecorder {
             .delivery
             .start_if_connected()
             .map(|_| ())
-            .ok_or_else(|| XCapError::new("Xorg recorder disconnected"))
+            .ok_or_else(|| XCapError::new("X11 recorder disconnected"))
     }
 
     pub fn stop(&self) -> XCapResult<()> {
@@ -116,7 +116,7 @@ fn capture_failure_disconnects_and_restart_recovers() {
     use std::sync::mpsc::{self, RecvTimeoutError};
     let (tx, rx) = mpsc::channel();
     let (recorder, frames) =
-        XorgVideoRecorder::spawn(move || rx.recv().unwrap_or(Err(XCapError::new("end")))).unwrap();
+        X11VideoRecorder::spawn(move || rx.recv().unwrap_or(Err(XCapError::new("end")))).unwrap();
     let timeout = Duration::from_secs(3);
     recorder.start().unwrap();
     tx.send(Err(XCapError::new("output removed"))).unwrap();

@@ -16,7 +16,7 @@ use super::connection::{
 };
 
 #[derive(Debug, Clone)]
-pub(crate) struct XorgMonitor {
+pub(crate) struct X11Monitor {
     pub(super) output: Output,
 }
 
@@ -218,7 +218,7 @@ fn is_builtin_edid(edid: &[u8]) -> bool {
     false
 }
 
-impl XorgMonitor {
+impl X11Monitor {
     pub(crate) fn all() -> XCapResult<Vec<Self>> {
         let (conn, _) = get_xcb_connection_and_index()?;
 

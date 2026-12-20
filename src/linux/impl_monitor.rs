@@ -9,18 +9,18 @@ use super::{
         capture::wayland_capture,
         screencopy::{self, MonitorInfo},
     },
-    xorg::{
+    x11::{
         capture::capture_monitor,
-        monitor::{XorgMonitor, logical_axis},
+        monitor::{X11Monitor, logical_axis},
     },
 };
 
 #[derive(Debug, Clone)]
 pub(crate) enum ImplMonitor {
-    Xorg(XorgMonitor),
+    X11(X11Monitor),
     Wayland(MonitorInfo),
     // XRandR provides metadata, while capture still goes through Wayland.
-    XWayland(XorgMonitor),
+    XWayland(X11Monitor),
 }
 
 impl ImplMonitor {
@@ -29,13 +29,13 @@ impl ImplMonitor {
         if wayland && let Ok(monitors) = screencopy::monitors() {
             return Ok(monitors.into_iter().map(Self::Wayland).collect());
         }
-        let wrap = if wayland { Self::XWayland } else { Self::Xorg };
-        Ok(XorgMonitor::all()?.into_iter().map(wrap).collect())
+        let wrap = if wayland { Self::XWayland } else { Self::X11 };
+        Ok(X11Monitor::all()?.into_iter().map(wrap).collect())
     }
 
-    pub(super) fn from_xorg_monitor(monitor: XorgMonitor) -> XCapResult<Self> {
+    pub(super) fn from_x11_monitor(monitor: X11Monitor) -> XCapResult<Self> {
         if !wayland::is_session() {
-            return Ok(Self::Xorg(monitor));
+            return Ok(Self::X11(monitor));
         }
         let Ok(monitors) = screencopy::monitors() else {
             return Ok(Self::XWayland(monitor));
@@ -71,14 +71,14 @@ impl ImplMonitor {
     pub fn id(&self) -> XCapResult<u32> {
         Ok(match self {
             Self::Wayland(info) => info.id,
-            Self::Xorg(monitor) | Self::XWayland(monitor) => monitor.id(),
+            Self::X11(monitor) | Self::XWayland(monitor) => monitor.id(),
         })
     }
 
     pub fn name(&self) -> XCapResult<String> {
         match self {
             Self::Wayland(info) => Ok(info.name.clone()),
-            Self::Xorg(monitor) | Self::XWayland(monitor) => monitor.name(),
+            Self::X11(monitor) | Self::XWayland(monitor) => monitor.name(),
         }
     }
 
@@ -89,7 +89,7 @@ impl ImplMonitor {
     fn horizontal_axis(&self) -> XCapResult<(i32, u32)> {
         match self {
             Self::Wayland(info) => Ok((info.x, info.width)),
-            Self::Xorg(monitor) | Self::XWayland(monitor) => {
+            Self::X11(monitor) | Self::XWayland(monitor) => {
                 let info = monitor.info()?;
                 Ok(logical_axis(info.x(), info.width(), self.scale()))
             }
@@ -99,7 +99,7 @@ impl ImplMonitor {
     fn vertical_axis(&self) -> XCapResult<(i32, u32)> {
         match self {
             Self::Wayland(info) => Ok((info.y, info.height)),
-            Self::Xorg(monitor) | Self::XWayland(monitor) => {
+            Self::X11(monitor) | Self::XWayland(monitor) => {
                 let info = monitor.info()?;
                 Ok(logical_axis(info.y(), info.height(), self.scale()))
             }
@@ -125,13 +125,13 @@ impl ImplMonitor {
     pub fn rotation(&self) -> XCapResult<f32> {
         match self {
             Self::Wayland(info) => Ok(info.rotation),
-            Self::Xorg(monitor) | Self::XWayland(monitor) => Ok(monitor.rotation_frequency()?.0),
+            Self::X11(monitor) | Self::XWayland(monitor) => Ok(monitor.rotation_frequency()?.0),
         }
     }
 
     fn scale(&self) -> f64 {
         match self {
-            Self::Xorg(_) => XorgMonitor::scale(),
+            Self::X11(_) => X11Monitor::scale(),
             Self::XWayland(_) => 1.0,
             Self::Wayland(info) => f64::from(info.scale),
         }
@@ -144,15 +144,15 @@ impl ImplMonitor {
     pub fn frequency(&self) -> XCapResult<f32> {
         match self {
             Self::Wayland(info) => Ok(info.frequency),
-            Self::Xorg(monitor) | Self::XWayland(monitor) => Ok(monitor.rotation_frequency()?.1),
+            Self::X11(monitor) | Self::XWayland(monitor) => Ok(monitor.rotation_frequency()?.1),
         }
     }
 
     pub fn is_primary(&self) -> XCapResult<bool> {
         match self {
-            Self::Xorg(monitor) | Self::XWayland(monitor) => Ok(monitor.info()?.primary()),
+            Self::X11(monitor) | Self::XWayland(monitor) => Ok(monitor.info()?.primary()),
             Self::Wayland(info) => {
-                let monitors = XorgMonitor::all().map_err(|_| XCapError::NotSupported)?;
+                let monitors = X11Monitor::all().map_err(|_| XCapError::NotSupported)?;
                 for monitor in monitors {
                     if !info.name.is_empty() && monitor.name()? == info.name {
                         return Ok(monitor.info()?.primary());
@@ -168,7 +168,7 @@ impl ImplMonitor {
             Self::Wayland(info) => {
                 Ok(info.name.starts_with("eDP") || info.name.starts_with("LVDS"))
             }
-            Self::Xorg(monitor) | Self::XWayland(monitor) => monitor.is_builtin(),
+            Self::X11(monitor) | Self::XWayland(monitor) => monitor.is_builtin(),
         }
     }
 
@@ -184,13 +184,13 @@ impl ImplMonitor {
                     info.height().into(),
                 ])
             }
-            Self::Xorg(_) => Err(XCapError::NotSupported),
+            Self::X11(_) => Err(XCapError::NotSupported),
         }
     }
 
     fn capture(&self, region: Option<[u32; 4]>) -> XCapResult<RgbaImage> {
         match self {
-            Self::Xorg(monitor) => capture_monitor(monitor, region),
+            Self::X11(monitor) => capture_monitor(monitor, region),
             Self::Wayland(_) | Self::XWayland(_) => wayland_capture(self, region),
         }
     }

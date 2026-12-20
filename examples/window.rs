@@ -11,7 +11,7 @@ fn main() -> XCapResult<()> {
             .is_ok_and(|session| session.eq_ignore_ascii_case("wayland"))
         {
             eprintln!(
-                "Native window enumeration depends on the Wayland compositor. If its window-list protocols are unavailable, XCap can only list XWayland windows."
+                "Native Wayland window enumeration requires a compositor window-list protocol or, on GNOME, the active xcap@nashaofu extension. XCap can also list XWayland windows."
             );
         }
     }

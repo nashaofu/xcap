@@ -6,7 +6,7 @@ XCap 是一个 Rust 2024 屏幕捕获库，提供显示器和窗口枚举、截�
 
 - `src/lib.rs` 导出公开类型。显示器、窗口和录屏接口分别位于 `src/monitor.rs`、`src/window.rs`、`src/video_recorder.rs`。
 - `src/macos/`、`src/windows/`、`src/linux/`、`src/ohos/` 和 `src/android/` 是平台实现。以 `src/lib.rs` 的目标平台条件和 `Cargo.toml` 的 feature 为准。
-- macOS 录屏使用 ScreenCaptureKit。Windows 默认用 DXGI，启用 `wgc` feature 时使用 Windows Graphics Capture。Linux 的 Xorg 和 Wayland 路径需要分别考虑。
+- macOS 录屏使用 ScreenCaptureKit。Windows 默认用 DXGI，启用 `wgc` feature 时使用 Windows Graphics Capture。Linux 的 X11 和 Wayland 路径需要分别考虑。
 - `examples/` 存放公开 API 用法和手动验证示例。公开 API 或平台行为发生变化时，同步检查示例、rustdoc 及相关 README。
 
 ## 修改约定

@@ -11,13 +11,13 @@ use xcb::{
 use crate::{XCapError, XCapResult, platform::impl_monitor::ImplMonitor};
 
 use super::{
-    capture::xorg_capture,
+    capture::x11_capture,
     connection::{get_atom, get_xcb_connection_and_index},
-    monitor::XorgMonitor,
+    monitor::X11Monitor,
 };
 
 #[derive(Debug, Clone)]
-pub(crate) struct XorgWindow {
+pub(crate) struct X11Window {
     window: Window,
 }
 
@@ -164,7 +164,7 @@ fn get_window_state(window: &Window) -> XCapResult<(bool, bool)> {
     ))
 }
 
-impl XorgWindow {
+impl X11Window {
     fn new(window: Window) -> Self {
         Self { window }
     }
@@ -261,7 +261,7 @@ impl XorgWindow {
                     let parent = query_tree_reply.parent();
                     if parent.resource_id() != 0 {
                         // Try to get title from parent window
-                        let parent_window = XorgWindow::new(parent);
+                        let parent_window = X11Window::new(parent);
                         return parent_window.title();
                     }
                 }
@@ -274,7 +274,7 @@ impl XorgWindow {
     }
 
     pub fn current_monitor(&self) -> XCapResult<ImplMonitor> {
-        let impl_monitors = XorgMonitor::all()?;
+        let impl_monitors = X11Monitor::all()?;
         let mut find_result = impl_monitors
             .first()
             .ok_or(XCapError::new("Get screen info failed"))?
@@ -314,7 +314,7 @@ impl XorgWindow {
             }
         }
 
-        ImplMonitor::from_xorg_monitor(find_result)
+        ImplMonitor::from_x11_monitor(find_result)
     }
 
     pub fn x(&self) -> XCapResult<i32> {
@@ -330,7 +330,7 @@ impl XorgWindow {
     }
 
     pub fn z(&self) -> XCapResult<i32> {
-        let impl_windows = XorgWindow::all()?;
+        let impl_windows = X11Window::all()?;
         let mut z = impl_windows.len() as i32;
         for impl_window in impl_windows {
             z -= 1;
@@ -372,7 +372,7 @@ impl XorgWindow {
     }
 
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
-        xorg_capture(self.window, 0, 0, self.width()?, self.height()?)
+        x11_capture(self.window, 0, 0, self.width()?, self.height()?)
     }
 }
 
@@ -399,8 +399,8 @@ fn reads_server_pid_without_window_property() -> XCapResult<()> {
     .map_err(xcb::Error::from)?;
 
     assert_eq!(
-        crate::Window::new(crate::platform::impl_window::ImplWindow::Xorg(
-            XorgWindow::new(window)
+        crate::Window::new(crate::platform::impl_window::ImplWindow::X11(
+            X11Window::new(window)
         ))
         .pid()?,
         std::process::id()

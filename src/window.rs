@@ -21,7 +21,9 @@ impl Window {
     /// capture is advertised. Otherwise it tries wlr-foreign-toplevel-management
     /// before ext-foreign-toplevel-list. With the standard list, XCap also uses
     /// COSMIC toplevel info v2 or later when available.
-    /// If neither is available, this lists XWayland windows via X11.
+    /// If neither protocol is available, XCap also checks the optional
+    /// `xcap@nashaofu` GNOME Shell extension for native windows.
+    /// XWayland windows are listed via X11 when available.
     /// Native Wayland window properties are snapshots. Call this method again
     /// to refresh them. Properties unavailable through the protocol, including
     /// z order, return [`crate::XCapError::NotSupported`].
@@ -38,6 +40,7 @@ impl Window {
     ///
     /// Native Wayland IDs are local to the process and stable while the
     /// window and its enumeration session remain open.
+    /// The GNOME extension reports GNOME Shell's window sequence number.
     pub fn id(&self) -> XCapResult<u32> {
         self.impl_window.id()
     }
@@ -71,26 +74,29 @@ impl Window {
     /// On Wayland, this uses the output reported by the compositor.
     /// If the compositor reports zero or multiple outputs, this returns
     /// [`crate::XCapError::NotSupported`].
+    /// With the GNOME extension, this uses the output with the largest positive
+    /// overlap with the window's logical frame. Equal overlaps are ambiguous.
     pub fn current_monitor(&self) -> XCapResult<Monitor> {
         Ok(Monitor::new(self.impl_window.current_monitor()?))
     }
     /// The window x coordinate.
     ///
-    /// On COSMIC Wayland, this is a global logical coordinate.
+    /// On COSMIC Wayland and with the GNOME extension, this is a global logical coordinate.
     pub fn x(&self) -> XCapResult<i32> {
         self.impl_window.x()
     }
     /// The window y coordinate.
     ///
-    /// On COSMIC Wayland, this is a global logical coordinate.
+    /// On COSMIC Wayland and with the GNOME extension, this is a global logical coordinate.
     pub fn y(&self) -> XCapResult<i32> {
         self.impl_window.y()
     }
     /// The window z coordinate.
     ///
-    /// On COSMIC, version 2 of the optional XCap metadata extension reports
-    /// stacking order within the active workspace of a single output. Higher
-    /// values are closer to the front. Windows without a rank return
+    /// On COSMIC, the optional toplevel metadata extension reports
+    /// stacking order within the active workspace of a single output.
+    /// The GNOME extension reports a rank within its window list snapshot.
+    /// In both cases, higher values are closer to the front. Windows without a rank return
     /// [`crate::XCapError::NotSupported`].
     pub fn z(&self) -> XCapResult<i32> {
         self.impl_window.z()
@@ -99,6 +105,7 @@ impl Window {
     ///
     /// On COSMIC Wayland, this is the width in logical units. For a window
     /// spanning multiple outputs, the reported dimensions must agree.
+    /// The GNOME extension reports the frame width in logical units.
     pub fn width(&self) -> XCapResult<u32> {
         self.impl_window.width()
     }
@@ -106,6 +113,7 @@ impl Window {
     ///
     /// On COSMIC Wayland, this is the height in logical units. For a window
     /// spanning multiple outputs, the reported dimensions must agree.
+    /// The GNOME extension reports the frame height in logical units.
     pub fn height(&self) -> XCapResult<u32> {
         self.impl_window.height()
     }
@@ -130,6 +138,8 @@ impl Window {
     /// source and image copy capture protocols and offer a supported
     /// shared-memory format. The window must still be open in its enumeration
     /// session. The image size is in pixels.
+    /// Windows listed through the GNOME extension can be captured when
+    /// window capture is allowed in the extension preferences.
     ///
     /// On Windows, the GDI backend uses the thread DPI API to crop invisible
     /// window borders in physical coordinates. On older systems, it crops

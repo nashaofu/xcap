@@ -8,7 +8,7 @@ use crate::error::{XCapError, XCapResult};
 
 use super::{
     connection::get_current_screen_buf,
-    monitor::{XorgMonitor, logical_axis},
+    monitor::{X11Monitor, logical_axis},
 };
 
 fn get_pixel8_rgba(bytes: &[u8], index: usize, _: ImageOrder) -> (u8, u8, u8, u8) {
@@ -42,7 +42,7 @@ fn get_pixel24_32_rgba(bytes: &[u8], index: usize, bit_order: ImageOrder) -> (u8
     }
 }
 
-pub fn xorg_capture(
+pub fn x11_capture(
     window: Window,
     x: i32,
     y: i32,
@@ -225,20 +225,20 @@ fn sub_unity_scale_covers_every_logical_unit() {
 }
 
 pub(crate) fn capture_monitor(
-    monitor: &XorgMonitor,
+    monitor: &X11Monitor,
     region: Option<[u32; 4]>,
 ) -> XCapResult<RgbaImage> {
     let info = monitor.info()?;
     let screen = get_current_screen_buf()?;
     let (x, y, width, height) = if let Some([x, y, width, height]) = region {
-        let scale = XorgMonitor::scale();
+        let scale = X11Monitor::scale();
         let (x, width) = physical_axis(x, width, info.x(), info.width(), scale)?;
         let (y, height) = physical_axis(y, height, info.y(), info.height(), scale)?;
         (x, y, width, height)
     } else {
         (0, 0, info.width().into(), info.height().into())
     };
-    xorg_capture(
+    x11_capture(
         screen.root(),
         i32::from(info.x()) + x,
         i32::from(info.y()) + y,

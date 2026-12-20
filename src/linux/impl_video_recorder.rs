@@ -2,21 +2,21 @@ use crate::{FrameReceiver, XCapResult};
 
 use super::{
     impl_monitor::ImplMonitor, wayland::video_recorder::WaylandVideoRecorder,
-    xorg::video_recorder::XorgVideoRecorder,
+    x11::video_recorder::X11VideoRecorder,
 };
 
 #[derive(Debug, Clone)]
 pub enum ImplVideoRecorder {
-    Xorg(XorgVideoRecorder),
+    X11(X11VideoRecorder),
     Wayland(WaylandVideoRecorder),
 }
 
 impl ImplVideoRecorder {
     pub fn new(monitor: ImplMonitor) -> XCapResult<(Self, FrameReceiver)> {
         match monitor {
-            ImplMonitor::Xorg(monitor) => {
-                let (recorder, receiver) = XorgVideoRecorder::new(monitor)?;
-                Ok((Self::Xorg(recorder), receiver))
+            ImplMonitor::X11(monitor) => {
+                let (recorder, receiver) = X11VideoRecorder::new(monitor)?;
+                Ok((Self::X11(recorder), receiver))
             }
             ImplMonitor::Wayland(_) | ImplMonitor::XWayland(_) => {
                 let (recorder, receiver) = WaylandVideoRecorder::new(monitor)?;
@@ -27,14 +27,14 @@ impl ImplVideoRecorder {
 
     pub fn start(&self) -> XCapResult<()> {
         match self {
-            ImplVideoRecorder::Xorg(recorder) => recorder.start(),
+            ImplVideoRecorder::X11(recorder) => recorder.start(),
             ImplVideoRecorder::Wayland(recorder) => recorder.start(),
         }
     }
 
     pub fn stop(&self) -> XCapResult<()> {
         match self {
-            ImplVideoRecorder::Xorg(recorder) => recorder.stop(),
+            ImplVideoRecorder::X11(recorder) => recorder.stop(),
             ImplVideoRecorder::Wayland(recorder) => recorder.stop(),
         }
     }
