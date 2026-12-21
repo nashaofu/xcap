@@ -119,12 +119,14 @@ windows = { version = "0.101.0", features = [
 ] }
 
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+async-io = "2"
 bitflags = "2.13"
 ashpd = { version = "0.14.3", default-features = false, features = [
   "async-io",
   "screencast",
   "screenshot",
 ] }
+futures-lite = "2"
 percent-encoding = "2.3.2"
 pipewire = "0.10.1"
 pollster = "1.0.3"

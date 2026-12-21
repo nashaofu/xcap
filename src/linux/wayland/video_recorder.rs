@@ -630,6 +630,87 @@ fn is_kde_session() -> bool {
     .unwrap_or(false)
 }
 
+async fn open_mutter(connector: &str) -> zbus::Result<(zbus::Connection, StreamTarget)> {
+    use std::collections::HashMap;
+
+    use futures_lite::{StreamExt, future::race};
+    use zbus::{OwnedObjectPath, OwnedVariant, Variant};
+
+    const SERVICE: &str = "org.gnome.Mutter.ScreenCast";
+    let options = HashMap::<&str, Variant<'_>>::new();
+    let connection = zbus::connection::Builder::session()
+        .method_timeout(Duration::from_secs(2))
+        .build()
+        .await?;
+    let target = {
+        let screencast = zbus::Proxy::new(
+            &connection,
+            SERVICE,
+            "/org/gnome/Mutter/ScreenCast",
+            SERVICE,
+        )
+        .await?;
+        let version: i32 = screencast.get_property("Version").await?;
+        let session_path: OwnedObjectPath = screencast.call("CreateSession", &options).await?;
+        let session = zbus::Proxy::new(
+            &connection,
+            SERVICE,
+            session_path.as_str(),
+            "org.gnome.Mutter.ScreenCast.Session",
+        )
+        .await?;
+        let stream_path: OwnedObjectPath = session
+            .call("RecordMonitor", &(connector, &options))
+            .await?;
+        let stream = zbus::Proxy::new(
+            &connection,
+            SERVICE,
+            stream_path.as_str(),
+            "org.gnome.Mutter.ScreenCast.Stream",
+        )
+        .await?;
+        let signal = if version >= 5 {
+            "PipeWireStreamAddedV2"
+        } else {
+            "PipeWireStreamAdded"
+        };
+        let mut nodes = stream.receive_signal(signal).await?;
+        session.call::<_, _, ()>("Start", &()).await?;
+        let message = race(async { nodes.next().await }, async {
+            async_io::Timer::after(Duration::from_secs(5)).await;
+            None
+        })
+        .await
+        .ok_or_else(|| zbus::Error::Failure("Mutter did not announce a PipeWire stream".into()))?;
+        if version >= 5 {
+            let mut properties: HashMap<String, OwnedVariant> = message.body().deserialize()?;
+            let serial = properties
+                .remove("node-serial")
+                .and_then(|value| u64::try_from(value).ok())
+                .ok_or_else(|| {
+                    zbus::Error::Failure("Mutter PipeWire stream has no node serial".into())
+                })?;
+            StreamTarget::Serial(serial)
+        } else {
+            StreamTarget::Node(message.body().deserialize()?)
+        }
+    };
+
+    // Mutter closes the session when this dedicated bus connection disconnects.
+    Ok((connection, target))
+}
+
+fn is_gnome_session() -> bool {
+    ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"]
+        .iter()
+        .filter_map(|name| env::var(name).ok())
+        .any(|value| {
+            value
+                .split(':')
+                .any(|entry| entry.trim().eq_ignore_ascii_case("GNOME"))
+        })
+}
+
 impl WaylandVideoRecorder {
     pub fn new(monitor: ImplMonitor) -> XCapResult<(Self, FrameReceiver)> {
         let (delivery, mut receiver) = DeliveryGate::new(2, None, None);
@@ -645,22 +726,30 @@ impl WaylandVideoRecorder {
         } else {
             None
         };
-        let portal = if native.is_none() {
-            Some(pollster::block_on(open_portal(&monitor))?)
+        let mut mutter = None;
+        let (session, remote, target) = if let Some(native) = &native {
+            let target = native
+                .serial()
+                .map_or_else(|| StreamTarget::Node(native.node()), StreamTarget::Serial);
+            (None, None, target)
+        } else if is_gnome_session() {
+            let ImplMonitor::Wayland(output) = &monitor else {
+                return Err(XCapError::new(
+                    "Mutter recording requires a native Wayland output",
+                ));
+            };
+            if output.name.is_empty() {
+                return Err(XCapError::new(
+                    "Mutter recording requires a monitor connector name",
+                ));
+            }
+            let (connection, target) = pollster::block_on(open_mutter(&output.name))
+                .map_err(|error| XCapError::new(format!("Mutter screencast: {error}")))?;
+            mutter = Some(connection);
+            (None, None, target)
         } else {
-            None
-        };
-        let (session, remote, target) = match portal {
-            Some((session, node, remote)) => {
-                (Some(session), Some(remote), StreamTarget::Node(node))
-            }
-            None => {
-                let native = native.as_ref().expect("native stream already opened");
-                let target = native
-                    .serial()
-                    .map_or_else(|| StreamTarget::Node(native.node()), StreamTarget::Serial);
-                (None, None, target)
-            }
+            let (session, node, remote) = pollster::block_on(open_portal(&monitor))?;
+            (Some(session), Some(remote), StreamTarget::Node(node))
         };
 
         let control = Arc::new(control);
@@ -741,6 +830,7 @@ impl WaylandVideoRecorder {
                 main_loop.run();
                 Ok(())
             })();
+            drop(mutter);
             drop(control);
             delivery.close();
             if let Err(error) = result {

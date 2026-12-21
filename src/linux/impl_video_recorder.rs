@@ -40,7 +40,7 @@ impl ImplVideoRecorder {
     }
 }
 
-/// Run in a logged-in desktop session, selecting the first monitor in the portal.
+/// Run in a logged-in desktop session. If prompted, select the first monitor.
 #[test]
 #[ignore = "requires a live Linux desktop and recording permission"]
 fn linux_recording_smoke() -> XCapResult<()> {

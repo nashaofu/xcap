@@ -286,16 +286,23 @@ To request HDR recording, set `VideoRecorderOptions::default().dynamic_range(Dyn
 
 - **Window enumeration and screenshots.** X11 also handles XWayland windows. Direct X11 window capture requires a viewable window and may return incomplete pixels for obscured regions. Native Wayland support depends on the compositor's window-list and capture protocols. Window properties are snapshots, and unavailable properties return `XCapError::NotSupported`. See the [COSMIC patch](patches/README.md) for native client PIDs and stacking order, or the desktop integrations below.
 - **Monitor screenshots.** Pass monitor-relative coordinates to `capture_region` in the units returned by `Monitor::width()` and `height()`. Scaling can change the returned pixel dimensions. X11 screenshots do not require user selection. The Wayland screenshot portal fallback requires a readable Wayland output layout with uniform scaling and can show a permission prompt. If the desktop layout changes during capture, enumerate again and retry.
-- **Recording.** X11 records the selected monitor directly. On KDE Wayland, XCap uses KWin directly. On other Wayland desktops, creating a recorder requests sharing through the portal. Restarting the same recorder reuses the existing portal session and opens a new PipeWire stream. Creating another recorder requests a new portal session. A restart timeout can leave the request pending, and `stop()` can cancel it. Dropping the receiver ends the session. After an X11 capture error, restore the display and call `start()` to reuse the receiver.
+- **Recording.** X11 records the selected monitor directly. On KDE Wayland, XCap uses KWin directly. On GNOME Wayland, XCap uses Mutter directly. On other Wayland desktops, creating a recorder requests sharing through the portal. Restarting the same recorder reuses the existing portal session and opens a new PipeWire stream. Creating another recorder requests a new portal session. A restart timeout can leave the request pending, and `stop()` can cancel it. Dropping the receiver ends the session. After an X11 capture error, restore the display and call `start()` to reuse the receiver.
 
 `Monitor::video_recorder()` automatically requests persistent Wayland authorization
-on supported portals outside KDE. After you select and share a display, XCap stores the
+when using a supported portal. After you select and share a display, XCap stores the
 restore token per executable path and monitor name under
 `$XDG_STATE_HOME/xcap/screencast` (default `~/.local/state/xcap/screencast`).
 A successful restore skips the picker on later launches. The portal may prompt
 again if it cannot restore authorization or state storage is unavailable.
 
 To verify stop and restart in a graphical session, run `cargo test --lib linux_recording_smoke -- --ignored`. If a portal picker opens, select the first enumerated monitor.
+
+### GNOME Wayland recording
+
+XCap uses Mutter's private ScreenCast D-Bus API to record the selected native
+Wayland output without a picker. The host application needs access to
+`org.gnome.Mutter.ScreenCast` on the session bus. If the API or the selected output
+is unavailable, creating the recorder returns an error.
 
 ### KDE Plasma 6 Wayland integration
 

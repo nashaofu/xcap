@@ -239,9 +239,14 @@ cargo run --example monitor_record_options -- --help
 
 - **窗口枚举和截图**。X11 也处理 XWayland 窗口。原生 Wayland 支持取决于合成器提供的窗口列表和截图协议。窗口属性是枚举时的快照，不可用的属性返回 `XCapError::NotSupported`。原生客户端 PID 和窗口层叠顺序见 [COSMIC 补丁](patches/README.md)，桌面环境接入方式见下文。
 - **显示器截图**。`capture_region` 的坐标相对于显示器，单位与 `Monitor::width()` 和 `height()` 一致。缩放可能改变返回图像的像素尺寸。Wayland 截图回退到 Portal 时要求桌面统一缩放。截图期间显示器断开或移动时，请重新枚举后重试。
-- **录屏**。KDE Wayland 直接使用 KWin 录制指定显示器。其他 Wayland 桌面通过 Portal 请求共享，重启同一个录屏器会复用会话并创建新的 PipeWire 流。重启超时后请求可能仍在处理，可调用 `stop()` 取消。丢弃接收端会结束 Wayland 录屏。X11 采集出错后，恢复显示器并调用 `start()` 即可复用接收端。
+- **录屏**。KDE Wayland 使用 KWin，GNOME Wayland 使用 Mutter，均可直接录制指定显示器。其他 Wayland 桌面通过 Portal 请求共享，重启同一个录屏器会复用会话并创建新的 PipeWire 流。重启超时后请求可能仍在处理，可调用 `stop()` 取消。丢弃接收端会结束 Wayland 录屏。X11 采集出错后，恢复显示器并调用 `start()` 即可复用接收端。
 
 在图形会话中运行 `cargo test --lib linux_recording_smoke -- --ignored` 可验证停止和重启。如果 Portal 弹出共享界面，请选择枚举到的第一台显示器。
+
+### GNOME Wayland 录屏
+
+XCap 通过 Mutter 的私有 ScreenCast D-Bus 接口录制指定的原生 Wayland 输出，无需弹出选屏窗口。
+宿主应用需要能访问会话总线上的 `org.gnome.Mutter.ScreenCast`。接口或指定输出不可用时，创建录屏器会返回错误。
 
 ### KDE Plasma 6 Wayland 接入
 
