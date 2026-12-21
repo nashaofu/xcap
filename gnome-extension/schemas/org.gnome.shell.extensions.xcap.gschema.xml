@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.xcap" path="/org/gnome/shell/extensions/xcap/">
+    <key name="allow-capture" type="b">
+      <default>false</default>
+      <summary>Allow window capture</summary>
+      <description>Allow applications on the session bus to capture individual windows without a picker.</description>
+    </key>
+  </schema>
+</schemalist>

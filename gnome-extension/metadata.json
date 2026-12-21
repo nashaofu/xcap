@@ -1,0 +1,9 @@
+{
+  "uuid": "xcap@nashaofu",
+  "name": "XCap",
+  "description": "List GNOME windows and optionally allow window screenshots on the session bus.",
+  "version": 3,
+  "settings-schema": "org.gnome.shell.extensions.xcap",
+  "shell-version": ["50"],
+  "url": "https://github.com/nashaofu/xcap"
+}

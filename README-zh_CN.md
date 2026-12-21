@@ -111,36 +111,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 -   屏幕录制
 
 ```rust
-use std::{thread, time::Duration};
+use std::time::Duration;
 use xcap::Monitor;
 
-fn main() {
-    let monitor = Monitor::from_point(100, 100).unwrap();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let monitor = Monitor::from_point(100, 100)?;
+    let (recorder, frames) = monitor.video_recorder()?;
 
-    let (video_recorder, sx) = monitor.video_recorder().unwrap();
-
-    thread::spawn(move || loop {
-        match sx.recv() {
-            Ok(frame) => {
-                println!("frame: {:?}", frame.width);
-            }
-            _ => continue,
-        }
-    });
-
-    println!("start");
-    video_recorder.start().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("stop");
-    video_recorder.stop().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("start");
-    video_recorder.start().unwrap();
-    thread::sleep(Duration::from_secs(2));
-    println!("stop");
-    video_recorder.stop().unwrap();
+    for _ in 0..2 {
+        recorder.start()?;
+        let received = frames.recv_timeout(Duration::from_secs(10));
+        recorder.stop()?;
+        let frame = received?;
+        println!("{} x {}", frame.width, frame.height);
+    }
+    Ok(())
 }
-
 ```
 
 -   带选项的屏幕录制（macOS / Windows）
@@ -198,61 +184,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 -   窗口截图
 
+在应用项目中运行 `cargo add xcap` 添加依赖。如果要试用本地 XCap 源码中的改动，
+可以在 `Cargo.toml` 中使用路径依赖，例如 `xcap = { path = "../xcap" }`。
+
+用 `Window::all()` 枚举窗口，再调用每个目标窗口的 `capture_image()`。
+遇到单个窗口返回 `NotSupported` 时可继续处理其他窗口。GNOME 扩展的安装方式和截图限制
+见 [GNOME Wayland 接入](#gnome-wayland-接入)。
+
 ```rust
-use fs_extra::dir;
-use std::time::Instant;
-use xcap::Window;
+use xcap::{Window, XCapError};
 
-fn normalized(filename: &str) -> String {
-    filename.replace(['|', '\\', ':', '/'], "")
-}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    for (index, window) in Window::all()?.into_iter().enumerate() {
+        println!("{index}: {}", window.title().unwrap_or_default());
 
-fn main() {
-    let start = Instant::now();
-    let windows = Window::all().unwrap();
-
-    dir::create_all("target/windows", true).unwrap();
-
-    let mut i = 0;
-    for window in windows {
-        // 最小化的窗口不能截屏
-        if window.is_minimized().unwrap() {
-            continue;
+        match window.capture_image() {
+            Ok(image) => image.save(format!("window-{index}.png"))?,
+            Err(XCapError::NotSupported) => {
+                eprintln!("窗口 {index} 无法截图");
+            }
+            Err(error) => eprintln!("窗口 {index} 截图失败：{error}"),
         }
-
-        println!(
-            "Window: {:?} {:?} {:?}",
-            window.title().unwrap(),
-            (
-                window.x().unwrap(),
-                window.y().unwrap(),
-                window.width().unwrap(),
-                window.height().unwrap()
-            ),
-            (
-                window.is_minimized().unwrap(),
-                window.is_maximized().unwrap()
-            )
-        );
-
-        let image = window.capture_image().unwrap();
-        image
-            .save(format!(
-                "target/windows/window-{}-{}.png",
-                i,
-                normalized(&window.title().unwrap())
-            ))
-            .unwrap();
-
-        i += 1;
     }
-
-    println!("运行耗时: {:?}", start.elapsed());
+    Ok(())
 }
-
 ```
 
-更多例子可以在 [examples](./examples) 目录中找到。录制示例可以这样运行：
+更多例子见 [examples](./examples)。在 Linux 和 macOS 上运行
+`bash scripts/run-examples.sh`，Windows 上运行 `.\scripts\run-examples.ps1`。
+两个脚本都会跳过当前平台不支持的示例。需要手动重启显卡驱动的两个 WGC 测试
+请在 Windows 上按 [窗口截图](examples/wgc_device_lost.rs) 和
+[屏幕录制](examples/wgc_device_lost_record.rs) 中的说明单独运行。
+
+录制示例可以这样运行：
 
 ```sh
 # 区域录制 + 帧率上限，首帧保存到 target/examples/monitor_record_region.png
@@ -271,6 +235,75 @@ cargo run --example monitor_record_options -- --help
 
 **源码兼容性**。完整构造 `VideoRecorderOptions` 和 `Frame` 的结构体字面量时，需要分别补上 `dynamic_range` 和 `hdr`。也可以使用选项的构建方法，以及 `Frame::new` 或 `Frame::new_at` 构造 SDR 帧。只需读取部分字段时，解构模式可用 `..` 省略其余字段。
 
+### Linux 采集行为
+
+- **窗口枚举和截图**。X11 也处理 XWayland 窗口。原生 Wayland 支持取决于合成器提供的窗口列表和截图协议。窗口属性是枚举时的快照，不可用的属性返回 `XCapError::NotSupported`。原生客户端 PID 和窗口层叠顺序见 [COSMIC 补丁](patches/README.md)，桌面环境接入方式见下文。
+- **显示器截图**。`capture_region` 的坐标相对于显示器，单位与 `Monitor::width()` 和 `height()` 一致。缩放可能改变返回图像的像素尺寸。Wayland 原生截图协议不可用时，XCap 在 GNOME 上从 Mutter 取一帧，在 KDE 上从 KWin 取一帧。其他 Wayland 桌面缺少原生采集接口时使用 ScreenCast Portal，可能需要手动共享指定显示器。截图期间显示器断开或移动时，请重新枚举后重试。
+- **录屏**。KDE Wayland 使用 KWin，GNOME Wayland 使用 Mutter，均可直接录制指定显示器。COSMIC Wayland 在独立 Wayland 连接可使用原生采集协议时，也可直接录制指定显示器，最高 30 fps。通过 Portal 录屏时，创建录屏器会请求共享，重启同一个录屏器会复用会话并创建新的 PipeWire 流。重启超时后请求可能仍在处理，可调用 `stop()` 取消。丢弃接收端会结束 Wayland 录屏。X11 或 COSMIC 原生采集出错后，恢复显示器并调用 `start()` 即可复用接收端。
+
+在图形会话中运行 `cargo test --lib linux_recording_smoke -- --ignored` 可验证停止和重启。如果 Portal 弹出共享界面，请选择枚举到的第一台显示器。
+
+### GNOME Wayland 录屏
+
+XCap 通过 Mutter 的私有 ScreenCast D-Bus 接口录制指定的原生 Wayland 输出，无需弹出选屏窗口。
+宿主应用需要能访问会话总线上的 `org.gnome.Mutter.ScreenCast`。接口或指定输出不可用时，创建录屏器会返回错误。
+
+### KDE Plasma 6 Wayland 接入
+
+显示器录屏可直接使用 KWin，无需弹出选屏。宿主应用需要在其桌面条目中声明
+`X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1`，并让 `Exec` 指向调用
+XCap 的可执行文件。KWin 未授予接口时，`Monitor::video_recorder()` 会返回错误。
+
+**运行录屏示例。** 在已登录的 KDE Wayland 会话中，从仓库根目录运行：
+
+```sh
+./scripts/kwin-monitor-record.sh
+```
+
+脚本使用 Python 3 从 Cargo 的输出定位可执行文件，支持自定义 Cargo target。退出时会移除临时 KWin 桌面条目。
+
+发布宿主应用时，把此接口声明加入应用随包安装的桌面条目。如果已有接口列表，
+在列表中追加 `zkde_screencast_unstable_v1`。
+
+原生 Wayland 窗口枚举或截图支持不足时，可安装 KWin 桥接服务。安装脚本随 XCap
+仓库和 GitHub Release 源码归档分发。crates.io 包提供客户端库。
+请在源码根目录运行以下命令。
+
+```sh
+./kwin-bridge/install.sh
+```
+
+桥接服务运行时，会话 D-Bus 上的应用可以请求窗口信息和截图。运行 `./kwin-bridge/disable.sh` 可停止服务并取消自启动，运行 `./kwin-bridge/uninstall.sh` 还会移除已安装文件和截图权限。[桥接协议](kwin-bridge/README.md)
+
+### GNOME Wayland 接入
+
+在 GNOME Shell 50 上，可安装 `xcap@nashaofu` 扩展来枚举和截取原生窗口。先在仓库根目录打包，再到目标用户的图形会话中安装并启用：
+
+```sh
+gnome-extensions pack --out-dir . gnome-extension
+gnome-extensions install xcap@nashaofu.shell-extension.zip
+gnome-extensions enable xcap@nashaofu
+```
+
+如果安装后 GNOME Shell 未识别扩展，请注销并重新登录。窗口截图需要运行 `gnome-extensions prefs xcap@nashaofu` 并开启 **Allow window capture**。开启后，会话 D-Bus 上的应用可以按窗口 ID 截图。
+
+枚举扩展提供窗口的逻辑坐标、尺寸和层叠顺序。XCap 以窗口边框和各显示器的逻辑重叠面积
+判断所在显示器。两种列表协议都不可用且枚举扩展未安装或未运行时，XCap 回退到 XWayland。
+
+在 GNOME 下截取窗口时，打开同一个扩展的设置，开启 **Allow window capture**。
+截图开关默认关闭。开启后，会话 D-Bus 上的应用可以按窗口 ID 截图。
+`Window::capture_image()` 直接截取指定窗口，无需选窗或切换焦点。已最小化或关闭的窗口可能无法截图。
+可以按下面的顺序打开设置并运行截图示例：
+
+```sh
+gnome-extensions prefs xcap@nashaofu
+cargo run --example window_capture
+```
+
+如果安装过旧版，请停用 `xcap-windows@nashaofu` 和
+`xcap-window-capture@nashaofu`。升级时给 `gnome-extensions install` 加上
+`--force`。
+
 ## Linux 系统要求
 
 在 Linux 上，需要安装下面这些依赖才能正常编译。
@@ -278,13 +311,13 @@ cargo run --example monitor_record_options -- --help
 Debian/Ubuntu:
 
 ```sh
-apt-get install pkg-config libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev
+apt-get install pkg-config libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev
 ```
 
 Alpine:
 
 ```sh
-apk add pkgconf llvm19-dev clang19-dev libxcb-dev libxrandr-dev dbus-dev pipewire-dev wayland-dev mesa-dev
+apk add pkgconf llvm19-dev clang19-dev libxcb-dev libxrandr-dev dbus-dev pipewire-dev wayland-dev
 ```
 
 ArchLinux:

@@ -1,6 +1,4 @@
-use std::{error::Error, fs};
-
-use xcap::Monitor;
+use std::error::Error;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn main() -> Result<(), Box<dyn Error>> {
@@ -9,6 +7,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn main() -> Result<(), Box<dyn Error>> {
+    use std::fs;
+    use xcap::Monitor;
+
     let monitor = Monitor::all()?
         .into_iter()
         .find(|monitor| monitor.is_primary().unwrap_or(false))

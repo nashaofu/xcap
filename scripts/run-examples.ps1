@@ -17,8 +17,14 @@ try {
   $PSNativeCommandUseErrorActionPreference = $false
   foreach ($source in $sources) {
     $name = $source.BaseName
-    if ($name -in 'monitor_record_smoke', 'monitor_record_options', 'monitor_record_region' -and
-      -not ($onWindows -or $onMacOS)) {
+    if ($name -in 'wgc_device_lost', 'wgc_device_lost_record') {
+      Write-Host "SKIP $name (manual Windows test, requires --features wgc)"
+      $skipped++
+      continue
+    }
+    $requiresDesktopApi = $name -in 'capture_image_hdr', 'monitor_record_smoke', 'monitor_record_options', 'monitor_record_region'
+    if (($name -eq 'windows_window_capture' -and -not $onWindows) -or
+      ($requiresDesktopApi -and -not ($onWindows -or $onMacOS))) {
       Write-Host "SKIP $name (unsupported on this platform)"
       $skipped++
       continue

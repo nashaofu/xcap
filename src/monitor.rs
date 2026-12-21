@@ -56,11 +56,11 @@ impl Monitor {
     pub fn y(&self) -> XCapResult<i32> {
         self.impl_monitor.y()
     }
-    /// The screen pixel width.
+    /// Screen width in monitor units, which can be logical units on Linux.
     pub fn width(&self) -> XCapResult<u32> {
         self.impl_monitor.width()
     }
-    /// The screen pixel height.
+    /// Screen height in monitor units, which can be logical units on Linux.
     pub fn height(&self) -> XCapResult<u32> {
         self.impl_monitor.height()
     }
@@ -88,11 +88,17 @@ impl Monitor {
 }
 
 impl Monitor {
-    /// Capture image of the monitor
+    /// Capture an image of the monitor.
+    ///
+    /// On Wayland, capture follows the selected output after layout changes.
+    /// If the output disappears, enumerate monitors again before retrying.
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
         self.impl_monitor.capture_image()
     }
 
+    /// Capture a rectangle relative to the monitor origin, in the same units
+    /// as [Self::width] and [Self::height]. Scaling can change the image size.
+    /// On Wayland the bounds are checked against the current output layout.
     pub fn capture_region(&self, x: u32, y: u32, width: u32, height: u32) -> XCapResult<RgbaImage> {
         self.impl_monitor.capture_region(x, y, width, height)
     }
@@ -120,6 +126,17 @@ impl Monitor {
         self.impl_monitor.capture_image_hdr_with_preview()
     }
 
+    /// Create a video recorder and its frame receiver.
+    ///
+    /// On KDE Wayland, creation uses KWin directly and requires native screencast authorization.
+    /// On GNOME Wayland, creation uses Mutter directly and requires access to its ScreenCast API.
+    /// On COSMIC Wayland, an available native output capture interface and a dedicated
+    /// connection allow recording the selected monitor directly at up to 30 FPS.
+    /// Native COSMIC capture begins in the background after starting the recorder.
+    /// If capture fails, the receiver reports disconnection and the recorder can be restarted.
+    /// The Wayland portal path requests screen sharing when creating the recorder.
+    /// The first request usually prompts the user to select and share the monitor.
+    /// Stopping and restarting the same recorder reuses the existing portal session.
     pub fn video_recorder(&self) -> XCapResult<(VideoRecorder, FrameReceiver)> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
