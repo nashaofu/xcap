@@ -5,6 +5,7 @@ use std::{
 
 pub(super) mod capture;
 pub(super) mod gnome;
+pub(super) mod native_video_recorder;
 mod protocols;
 pub(super) mod screencopy;
 pub(super) mod video_recorder;

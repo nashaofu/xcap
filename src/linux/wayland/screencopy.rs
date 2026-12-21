@@ -5,8 +5,8 @@
 
 use std::{
     fs::File,
-    io::{ErrorKind, Read},
-    os::fd::AsFd,
+    io::ErrorKind,
+    os::{fd::AsFd, unix::fs::FileExt},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -46,6 +46,7 @@ use super::{
 
 mod image_copy;
 pub(super) mod kwin;
+pub(in crate::platform) use image_copy::OutputCapture;
 pub(crate) use image_copy::capture_window;
 
 fn wayland_error(error: impl ToString) -> XCapError {
@@ -122,7 +123,7 @@ impl Output {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct BufferInfo {
     format: Format,
     width: u32,
@@ -455,10 +456,10 @@ struct ShmBuffer {
 }
 
 impl ShmBuffer {
-    fn image(mut self, y_invert: bool, transform: Transform) -> XCapResult<RgbaImage> {
+    fn image(&self, y_invert: bool, transform: Transform) -> XCapResult<RgbaImage> {
         // Read only after ready; no unsafe shared-memory mapping is necessary.
         let mut data = allocate_bytes(self.info.byte_length()?)?;
-        self.file.read_exact(&mut data)?;
+        self.file.read_exact_at(&mut data, 0)?;
         let image = decode_buffer(self.info, &data, y_invert)?;
         Ok(transform_image(image, transform))
     }
@@ -868,6 +869,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 }
                 "ext_foreign_toplevel_image_capture_source_manager_v1" => {
                     state.image_copy.toplevel = Some(name);
+                }
+                "ext_output_image_capture_source_manager_v1" => {
+                    state.image_copy.output = Some(name);
                 }
                 "ext_image_copy_capture_manager_v1" => {
                     state.image_copy.capture = Some(name);

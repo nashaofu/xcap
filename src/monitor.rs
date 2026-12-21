@@ -129,7 +129,12 @@ impl Monitor {
     /// Create a video recorder and its frame receiver.
     ///
     /// On KDE Wayland, creation uses KWin directly and requires native screencast authorization.
-    /// On other Wayland desktops, creation requests screen sharing through the portal.
+    /// On GNOME Wayland, creation uses Mutter directly and requires access to its ScreenCast API.
+    /// On COSMIC Wayland, an available native output capture interface and a dedicated
+    /// connection allow recording the selected monitor directly at up to 30 FPS.
+    /// Native COSMIC capture begins in the background after starting the recorder.
+    /// If capture fails, the receiver reports disconnection and the recorder can be restarted.
+    /// The Wayland portal path requests screen sharing when creating the recorder.
     /// The first request usually prompts the user to select and share the monitor.
     /// When the portal grants persistent authorization, later requests can restore it.
     /// Stopping and restarting the same recorder reuses the existing portal session.
