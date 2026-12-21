@@ -128,7 +128,8 @@ impl Monitor {
 
     /// Create a video recorder and its frame receiver.
     ///
-    /// On Wayland, creation requests screen sharing through the desktop portal.
+    /// On KDE Wayland, creation uses KWin directly and requires native screencast authorization.
+    /// On other Wayland desktops, creation requests screen sharing through the portal.
     /// The first request usually prompts the user to select and share the monitor.
     /// When the portal grants persistent authorization, later requests can restore it.
     /// Stopping and restarting the same recorder reuses the existing portal session.

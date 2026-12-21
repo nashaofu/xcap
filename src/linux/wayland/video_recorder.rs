@@ -5,7 +5,10 @@ use std::{
     fs::{self, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
     io::{Cursor, ErrorKind, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::{
+        fd::OwnedFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, Weak, mpsc},
@@ -14,9 +17,10 @@ use std::{
 };
 
 use ashpd::desktop::{
-    PersistMode,
+    PersistMode, Session,
     screencast::{Screencast, SelectSourcesOptions, SourceType},
 };
+use ashpd::zbus;
 
 use pipewire::{
     channel,
@@ -34,12 +38,15 @@ use pipewire::{
             video::{VideoFormat, VideoInfoRaw},
         },
         pod::{self, Pod, serialize::PodSerializer},
+        support::system::IoFlags,
         utils::{Direction, Fraction, Rectangle, SpaTypes},
     },
     stream::{StreamFlags, StreamListener, StreamRc, StreamState},
 };
 
 use crate::platform::impl_monitor::ImplMonitor;
+
+use super::screencopy::kwin::KWinStream;
 use crate::{
     FrameReceiver, XCapError, XCapResult,
     video_recorder::{DeliveryGate, Frame},
@@ -277,23 +284,36 @@ struct CaptureStream {
     start: Rc<StreamStart>,
 }
 
+#[derive(Clone, Copy)]
+enum StreamTarget {
+    Node(u32),
+    Serial(u64),
+}
+
 impl CaptureStream {
     fn open(
         core: &CoreRc,
-        stream_id: u32,
+        target: StreamTarget,
         main_loop: &MainLoopRc,
         gate: &Arc<DeliveryGate>,
         startup: Option<Reply>,
     ) -> XCapResult<Self> {
-        let stream = StreamRc::new(
-            core.clone(),
-            "XCap",
-            properties::properties! {
-                *MEDIA_TYPE => "Video",
-                *MEDIA_CATEGORY => "Capture",
-                *MEDIA_ROLE => "Screen",
-            },
-        )?;
+        let mut properties = properties::properties! {
+            *MEDIA_TYPE => "Video",
+            *MEDIA_CATEGORY => "Capture",
+            *MEDIA_ROLE => "Screen",
+        };
+        properties.insert("node.dont-fallback", "true");
+        properties.insert("node.dont-reconnect", "true");
+        properties.insert("node.dont-move", "true");
+        let node = match target {
+            StreamTarget::Node(node) => Some(node),
+            StreamTarget::Serial(serial) => {
+                properties.insert("target.object", serial.to_string());
+                None
+            }
+        };
+        let stream = StreamRc::new(core.clone(), "XCap", properties)?;
 
         let start = Rc::new(StreamStart::default());
         let listener = stream
@@ -398,7 +418,7 @@ impl CaptureStream {
 
         stream.connect(
             Direction::Input,
-            Some(stream_id),
+            node,
             StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::INACTIVE,
             &mut params,
         )?;
@@ -502,97 +522,146 @@ fn restore_token_is_replaced_and_removed() -> XCapResult<()> {
     Ok(())
 }
 
+async fn open_portal(monitor: &ImplMonitor) -> XCapResult<(Session<Screencast>, u32, OwnedFd)> {
+    let [x, y, width, height] = monitor.current_wayland_bounds()?;
+    let position = (x, y);
+    let dimensions = (width, height);
+    let proxy = Screencast::new()
+        .await
+        .map_err(|e| XCapError::new(e.to_string()))?;
+
+    let state = if proxy.version() >= 4 {
+        restore_state_dir(monitor).and_then(|directory| {
+            match lock_restore_state(&directory)
+                .and_then(|lock| Ok((lock, read_restore_token(&directory)?)))
+            {
+                Ok((lock, token)) => Some((directory, lock, token)),
+                Err(error) => {
+                    log::debug!("Cannot read screencast restore state: {error}");
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
+
+    let session = proxy
+        .create_session(Default::default())
+        .await
+        .map_err(|e| XCapError::new(e.to_string()))?;
+
+    let mut options = SelectSourcesOptions::default().set_sources(SourceType::MONITOR);
+    if let Some((_, _, token)) = &state {
+        options = options
+            .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            .set_restore_token(token.as_deref());
+    }
+    proxy
+        .select_sources(&session, options)
+        .await
+        .map_err(|e| XCapError::new(e.to_string()))?
+        .response()
+        .map_err(|e| XCapError::new(e.to_string()))?;
+
+    let response = proxy
+        .start(&session, None, Default::default())
+        .await
+        .map_err(|e| XCapError::new(e.to_string()))?
+        .response()
+        .map_err(|e| XCapError::new(e.to_string()))?;
+
+    let stream = response
+        .streams()
+        .first()
+        .ok_or_else(|| XCapError::new("no stream found / selected"))?;
+    let selected_position = stream.position();
+    let selected_size = stream.size();
+    let source_error = if monitor.current_wayland_bounds().ok() != Some([x, y, width, height]) {
+        Some("Monitor disconnected or moved during portal selection")
+    } else if selected_position.is_some_and(|value| value != position)
+        || selected_size.is_some_and(|value| value != dimensions)
+    {
+        Some("Portal selected a different monitor")
+    } else if selected_position.is_none() || selected_size.is_none() {
+        Some("Cannot verify the selected monitor: Portal did not report both its position and size")
+    } else {
+        None
+    };
+    if let Some(error) = source_error {
+        let _ = session.close().await;
+        return Err(XCapError::new(error));
+    }
+    if let Some((directory, _, _)) = &state
+        && let Err(error) = save_restore_token(directory, response.restore_token())
+    {
+        log::debug!("Cannot save screencast restore state: {error}");
+    }
+    let remote = proxy
+        .open_pipe_wire_remote(&session, Default::default())
+        .await
+        .map_err(XCapError::new)?;
+    Ok::<_, XCapError>((session, stream.pipe_wire_node_id(), remote))
+}
+
+fn is_kde_session() -> bool {
+    let current = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let session = env::var("XDG_SESSION_DESKTOP").unwrap_or_default();
+    let mut desktops = current
+        .split(':')
+        .chain(session.split(':'))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .peekable();
+    if desktops.peek().is_some() {
+        return desktops.any(|entry| {
+            entry.eq_ignore_ascii_case("KDE") || entry.eq_ignore_ascii_case("plasma")
+        });
+    }
+    // Launchers may omit desktop variables while keeping the session bus.
+    pollster::block_on(async {
+        let connection = zbus::connection::Builder::session()
+            .method_timeout(Duration::from_secs(2))
+            .build()
+            .await?;
+        let bus = zbus::fdo::DBusProxy::new(&connection).await?;
+        bus.name_has_owner("org.kde.KWin".try_into()?).await
+    })
+    .unwrap_or(false)
+}
+
 impl WaylandVideoRecorder {
     pub fn new(monitor: ImplMonitor) -> XCapResult<(Self, FrameReceiver)> {
         let (delivery, mut receiver) = DeliveryGate::new(2, None, None);
         let (control, control_rx) = channel::channel();
         let (ready, ready_rx) = mpsc::sync_channel(1);
-        let [x, y, width, height] = monitor.current_wayland_bounds()?;
-        let position = (x, y);
-        let dimensions = (width, height);
-
-        let (session, stream_id, remote) = pollster::block_on(async {
-            let proxy = Screencast::new()
-                .await
-                .map_err(|e| XCapError::new(e.to_string()))?;
-
-            let state = if proxy.version() >= 4 {
-                restore_state_dir(&monitor).and_then(|directory| {
-                    match lock_restore_state(&directory)
-                        .and_then(|lock| Ok((lock, read_restore_token(&directory)?)))
-                    {
-                        Ok((lock, token)) => Some((directory, lock, token)),
-                        Err(error) => {
-                            log::debug!("Cannot read screencast restore state: {error}");
-                            None
-                        }
-                    }
-                })
-            } else {
-                None
+        let native = if is_kde_session() {
+            let ImplMonitor::Wayland(output) = &monitor else {
+                return Err(XCapError::new(
+                    "KWin recording requires a native Wayland output",
+                ));
             };
-
-            let session = proxy
-                .create_session(Default::default())
-                .await
-                .map_err(|e| XCapError::new(e.to_string()))?;
-
-            let mut options = SelectSourcesOptions::default().set_sources(SourceType::MONITOR);
-            if let Some((_, _, token)) = &state {
-                options = options
-                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                    .set_restore_token(token.as_deref());
+            Some(KWinStream::open(output)?)
+        } else {
+            None
+        };
+        let portal = if native.is_none() {
+            Some(pollster::block_on(open_portal(&monitor))?)
+        } else {
+            None
+        };
+        let (session, remote, target) = match portal {
+            Some((session, node, remote)) => {
+                (Some(session), Some(remote), StreamTarget::Node(node))
             }
-            proxy
-                .select_sources(&session, options)
-                .await
-                .map_err(|e| XCapError::new(e.to_string()))?
-                .response()
-                .map_err(|e| XCapError::new(e.to_string()))?;
-
-            let response = proxy
-                .start(&session, None, Default::default())
-                .await
-                .map_err(|e| XCapError::new(e.to_string()))?
-                .response()
-                .map_err(|e| XCapError::new(e.to_string()))?;
-
-            let stream = response
-                .streams()
-                .first()
-                .ok_or_else(|| XCapError::new("no stream found / selected"))?;
-            let selected_position = stream.position();
-            let selected_size = stream.size();
-            let source_error = if monitor.current_wayland_bounds().ok()
-                != Some([x, y, width, height])
-            {
-                Some("Monitor disconnected or moved during portal selection")
-            } else if selected_position.is_some_and(|value| value != position)
-                || selected_size.is_some_and(|value| value != dimensions)
-            {
-                Some("Portal selected a different monitor")
-            } else if selected_position.is_none() || selected_size.is_none() {
-                Some(
-                    "Cannot verify the selected monitor: Portal did not report both its position and size",
-                )
-            } else {
-                None
-            };
-            if let Some(error) = source_error {
-                let _ = session.close().await;
-                return Err(XCapError::new(error));
+            None => {
+                let native = native.as_ref().expect("native stream already opened");
+                let target = native
+                    .serial()
+                    .map_or_else(|| StreamTarget::Node(native.node()), StreamTarget::Serial);
+                (None, None, target)
             }
-            if let Some((directory, _, _)) = &state
-                && let Err(error) = save_restore_token(directory, response.restore_token())
-            {
-                log::debug!("Cannot save screencast restore state: {error}");
-            }
-            let remote = proxy
-                .open_pipe_wire_remote(&session, Default::default())
-                .await
-                .map_err(XCapError::new)?;
-            Ok::<_, XCapError>((session, stream.pipe_wire_node_id(), remote))
-        })?;
+        };
 
         let control = Arc::new(control);
         receiver.shutdown = Some(ReceiverShutdown(Arc::downgrade(&control)));
@@ -606,15 +675,31 @@ impl WaylandVideoRecorder {
 
                 let main_loop = MainLoopRc::new(None)?;
                 let context = ContextRc::new(&main_loop, None)?;
-                let core = context.connect_fd_rc(remote, None)?;
+                let core = match remote {
+                    Some(remote) => context.connect_fd_rc(remote, None)?,
+                    None => context.connect_rc(None)?,
+                };
+                let _native_events = if let Some(native) = native {
+                    let fd = native.poll_fd()?;
+                    let native = RefCell::new(native);
+                    let event_loop = main_loop.clone();
+                    let ready = ready.clone();
+                    Some(main_loop.loop_().add_io(
+                        fd,
+                        IoFlags::IN | IoFlags::ERR | IoFlags::HUP,
+                        move |_| {
+                            if let Err(error) = native.borrow_mut().dispatch() {
+                                let _ = ready.try_send(Err(error));
+                                event_loop.quit();
+                            }
+                        },
+                    ))
+                } else {
+                    None
+                };
 
-                let initial = CaptureStream::open(
-                    &core,
-                    stream_id,
-                    &main_loop,
-                    &delivery,
-                    Some(ready.clone()),
-                )?;
+                let initial =
+                    CaptureStream::open(&core, target, &main_loop, &delivery, Some(ready.clone()))?;
                 let current = RefCell::new(Some(initial));
                 let control_loop = main_loop.clone();
                 let gate = delivery.clone();
@@ -638,7 +723,7 @@ impl WaylandVideoRecorder {
                                 Some(stream) => stream,
                                 None => match CaptureStream::open(
                                     &core,
-                                    stream_id,
+                                    target,
                                     &control_loop,
                                     &gate,
                                     None,
@@ -662,7 +747,9 @@ impl WaylandVideoRecorder {
                 let _ = ready.try_send(Err(error));
             }
             drop(ready);
-            if let Err(error) = pollster::block_on(session.close()) {
+            if let Some(session) = session
+                && let Err(error) = pollster::block_on(session.close())
+            {
                 log::debug!("Failed to close screencast session: {error}");
             }
         })?;

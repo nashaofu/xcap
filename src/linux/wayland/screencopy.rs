@@ -45,6 +45,7 @@ use super::{
 };
 
 mod image_copy;
+pub(super) mod kwin;
 pub(crate) use image_copy::capture_window;
 
 fn wayland_error(error: impl ToString) -> XCapError {
@@ -133,6 +134,9 @@ struct BufferInfo {
 pub(super) struct State {
     pub(super) windows: WindowList,
     pub(super) outputs: Vec<Output>,
+    kwin_screencast: Option<(u32, u32)>,
+    kwin_node: Option<u32>,
+    kwin_serial: Option<u64>,
     output_manager: Option<ZxdgOutputManagerV1>,
     shm: Option<WlShm>,
     screencopy: Option<ZwlrScreencopyManagerV1>,
@@ -857,6 +861,7 @@ impl Dispatch<WlRegistry, ()> for State {
                 "zxdg_output_manager_v1" => {
                     state.output_manager = Some(registry.bind(name, version.min(3), qh, ()));
                 }
+                "zkde_screencast_unstable_v1" => state.kwin_screencast = Some((name, version)),
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy = Some(registry.bind(name, version.min(2), qh, ()));
@@ -870,6 +875,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 _ => state.windows.global(&interface, name, version),
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if state.kwin_screencast.is_some_and(|(id, _)| id == name) {
+                    state.kwin_screencast = None;
+                }
                 state.image_copy.remove(name);
                 state.windows.remove_global(name);
                 if let Some(index) = state.outputs.iter().position(|o| o.global_name == name) {
