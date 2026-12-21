@@ -108,13 +108,16 @@ impl Output {
         {
             return None;
         }
-        let height = match self.transform {
+        Some(f64::from(self.oriented_pixel_height()) / f64::from(self.region.height))
+    }
+
+    fn oriented_pixel_height(&self) -> i32 {
+        match self.transform {
             Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270 => {
                 self.pixel_width
             }
             _ => self.pixel_height,
-        };
-        Some(f64::from(height) / f64::from(self.region.height))
+        }
     }
 }
 
@@ -463,7 +466,7 @@ impl Drop for ShmBuffer {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MonitorInfo {
     pub id: u32,
     pub name: String,
@@ -471,6 +474,7 @@ pub(crate) struct MonitorInfo {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    pub pixel_height: u32,
     pub scale: f32,
     pub rotation: f32,
     pub frequency: f32,
@@ -508,6 +512,7 @@ fn follows_output_identity_across_layout_changes() {
         y: 0,
         width: 1920,
         height: 1080,
+        pixel_height: 1080,
         scale: 1.0,
         rotation: 0.0,
         frequency: 60.0,
@@ -554,6 +559,7 @@ pub(crate) fn monitors() -> XCapResult<Vec<MonitorInfo>> {
                     y: output.region.y,
                     width: output.region.width as u32,
                     height: output.region.height as u32,
+                    pixel_height: output.oriented_pixel_height() as u32,
                     scale,
                     rotation,
                     frequency: output.refresh as f32 / 1000.0,

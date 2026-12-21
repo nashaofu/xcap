@@ -1,6 +1,9 @@
 use std::{sync::Arc, thread, time::Duration};
 
-use xcb::{Connection, randr::Output, x::Window};
+use xcb::{
+    Connection,
+    x::{Atom, Window},
+};
 
 use super::{
     capture::capture_on,
@@ -18,20 +21,14 @@ struct Capture {
 }
 
 impl Capture {
-    fn open() -> XCapResult<Self> {
-        let (conn, index) = get_xcb_connection_and_index()?;
-        let root = conn
-            .get_setup()
-            .roots()
-            .nth(index as usize)
-            .ok_or_else(|| XCapError::new("Missing X11 screen"))?
-            .root();
+    fn open(root: Window) -> XCapResult<Self> {
+        let (conn, _) = get_xcb_connection_and_index()?;
         Ok(Self { conn, root })
     }
 
-    fn frame(&self, output: Output) -> XCapResult<image::RgbaImage> {
+    fn frame(&self, name: Atom) -> XCapResult<image::RgbaImage> {
         // Keep the connection but refresh geometry to handle hotplug and mode changes.
-        let info = monitor_info(&self.conn, self.root, output)?;
+        let info = monitor_info(&self.conn, self.root, name)?;
         capture_on(
             &self.conn,
             self.root,
@@ -59,14 +56,15 @@ pub struct X11VideoRecorder(Arc<Recorder>);
 
 impl X11VideoRecorder {
     pub(crate) fn new(monitor: X11Monitor) -> XCapResult<(Self, FrameReceiver)> {
-        let output = monitor.output;
+        let name = monitor.name;
+        let root = monitor.root;
         let mut capture: Option<Capture> = None;
         Self::spawn(move || {
             let session = match capture.take() {
                 Some(session) => session,
-                None => Capture::open()?,
+                None => Capture::open(root)?,
             };
-            let image = session.frame(output)?;
+            let image = session.frame(name)?;
             capture = Some(session);
             Ok(image)
         })

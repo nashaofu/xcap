@@ -62,6 +62,20 @@ async fn org_freedesktop_portal_screenshot(
     width: i32,
     height: i32,
 ) -> XCapResult<RgbaImage> {
+    let layout = portal_layout()?;
+    if layout.is_empty() {
+        return Err(XCapError::NotSupported);
+    }
+    // The portal returns a single image without per-output pixel offsets.
+    if !can_share_scale(
+        layout
+            .iter()
+            .map(|output| (output.height, output.pixel_height)),
+    ) {
+        return Err(XCapError::new(
+            "Cannot map portal screenshot with mixed output scales",
+        ));
+    }
     let screenshot_response = Screenshot::request()
         .interactive(false)
         .send()
@@ -73,14 +87,19 @@ async fn org_freedesktop_portal_screenshot(
     let filename = safe_uri_to_path(screenshot_response.uri().as_str())?;
     defer! { let _ = fs::remove_file(&filename); }
     let image = image::open(&filename)?;
+    if portal_layout()? != layout {
+        return Err(XCapError::new(
+            "Desktop layout changed during portal screenshot",
+        ));
+    }
     let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
-    for monitor in ImplMonitor::all()? {
-        let left = i64::from(monitor.x()?);
-        let top = i64::from(monitor.y()?);
+    for output in layout {
+        let left = i64::from(output.x);
+        let top = i64::from(output.y);
         bounds[0] = bounds[0].min(left);
         bounds[1] = bounds[1].min(top);
-        bounds[2] = bounds[2].max(left + i64::from(monitor.width()?));
-        bounds[3] = bounds[3].max(top + i64::from(monitor.height()?));
+        bounds[2] = bounds[2].max(left + i64::from(output.width));
+        bounds[3] = bounds[3].max(top + i64::from(output.height));
     }
     let [x, y, w, h] = portal_region(
         bounds,
@@ -88,6 +107,30 @@ async fn org_freedesktop_portal_screenshot(
         [x, y, width, height],
     )?;
     Ok(image.crop_imm(x, y, w, h).into_rgba8())
+}
+
+fn portal_layout() -> XCapResult<Vec<screencopy::MonitorInfo>> {
+    let mut outputs = screencopy::monitors()?;
+    outputs.sort_unstable_by_key(|output| output.id);
+    Ok(outputs)
+}
+
+fn can_share_scale(heights: impl IntoIterator<Item = (u32, u32)>) -> bool {
+    let (mut min_scale, mut max_scale) = (0.0_f64, f64::INFINITY);
+    for (logical, physical) in heights {
+        let logical = f64::from(logical);
+        let physical = f64::from(physical);
+        // An integer logical height represents a rounded compositor dimension.
+        min_scale = min_scale.max(physical / (logical + 0.5));
+        max_scale = max_scale.min(physical / (logical - 0.5));
+    }
+    min_scale <= max_scale
+}
+
+#[test]
+fn portal_accepts_uniform_fractional_scale_with_rounded_output_sizes() {
+    assert!(can_share_scale([(617, 1080), (823, 1440)]));
+    assert!(!can_share_scale([(617, 1080), (960, 1440)]));
 }
 
 // Portal screenshots have no per-output metadata. Only crop a desktop canvas

@@ -131,7 +131,7 @@ impl ImplMonitor {
 
     fn scale(&self) -> f64 {
         match self {
-            Self::X11(_) => X11Monitor::scale(),
+            Self::X11(monitor) => monitor.scale(),
             Self::XWayland(_) => 1.0,
             Self::Wayland(info) => f64::from(info.scale),
         }

@@ -176,6 +176,7 @@ fn resolves_a_window_to_the_unique_monitor_with_the_largest_overlap() {
         y: 0,
         width: 1920,
         height: 1080,
+        pixel_height: 1080,
         scale: 1.0,
         rotation: 0.0,
         frequency: 60.0,
@@ -185,6 +186,7 @@ fn resolves_a_window_to_the_unique_monitor_with_the_largest_overlap() {
         name: "DP-2".into(),
         x: 0,
         scale: 1.5,
+        pixel_height: 1620,
         ..left.clone()
     };
     let monitors = vec![left, right];

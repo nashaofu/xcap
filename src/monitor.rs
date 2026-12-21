@@ -126,6 +126,12 @@ impl Monitor {
         self.impl_monitor.capture_image_hdr_with_preview()
     }
 
+    /// Create a video recorder and its frame receiver.
+    ///
+    /// On Wayland, creation requests screen sharing through the desktop portal.
+    /// The first request usually prompts the user to select and share the monitor.
+    /// When the portal grants persistent authorization, later requests can restore it.
+    /// Stopping and restarting the same recorder reuses the existing portal session.
     pub fn video_recorder(&self) -> XCapResult<(VideoRecorder, FrameReceiver)> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {

@@ -141,8 +141,8 @@ to ten frames, drops incoming frames when full, and clears pending frames on
 authorization. If the system cancels or ends the session, the receiver reports
 disconnection. Call `start()` again and begin a new receive loop to reuse the
 same receiver. On Linux the queue keeps the latest two frames and clears on
-`stop()`. Wayland recording requires the user to select the requested monitor
-in the Portal and requires the Portal to report its position and size.
+`stop()`. On Wayland, `Monitor::video_recorder()` usually opens a sharing dialog.
+Select the requested monitor. The portal must report its position and size.
 
 The recording smoke test works on macOS and Windows. It records a region of the
 primary display as a three-second silent H.264 MP4 and verifies that capture
@@ -284,9 +284,16 @@ To request HDR recording, set `VideoRecorderOptions::default().dynamic_range(Dyn
 
 ### Linux capture
 
-- **Window enumeration and screenshots.** X11 also handles XWayland windows. Native Wayland support depends on the compositor's window-list and capture protocols. Window properties are snapshots, and unavailable properties return `XCapError::NotSupported`. See the [COSMIC patch](patches/README.md) for native client PIDs and stacking order, or the desktop integrations below.
-- **Monitor screenshots.** Pass monitor-relative coordinates to `capture_region` in the units returned by `Monitor::width()` and `height()`. Scaling can change the returned pixel dimensions. The Wayland screenshot portal fallback requires uniform desktop scaling. If a monitor disconnects or moves during capture, enumerate again and retry.
-- **Recording.** On Wayland, select the requested monitor in the portal. Restart reuses portal authorization and opens a new PipeWire stream. A restart timeout can leave the request pending, and `stop()` can cancel it. Dropping the receiver ends the session. After an X11 capture error, restore the display and call `start()` to reuse the receiver.
+- **Window enumeration and screenshots.** X11 also handles XWayland windows. Direct X11 window capture requires a viewable window and may return incomplete pixels for obscured regions. Native Wayland support depends on the compositor's window-list and capture protocols. Window properties are snapshots, and unavailable properties return `XCapError::NotSupported`. See the [COSMIC patch](patches/README.md) for native client PIDs and stacking order, or the desktop integrations below.
+- **Monitor screenshots.** Pass monitor-relative coordinates to `capture_region` in the units returned by `Monitor::width()` and `height()`. Scaling can change the returned pixel dimensions. X11 screenshots do not require user selection. The Wayland screenshot portal fallback requires a readable Wayland output layout with uniform scaling and can show a permission prompt. If the desktop layout changes during capture, enumerate again and retry.
+- **Recording.** X11 records the selected monitor directly. On Wayland, creating a recorder requests sharing through the portal. Restarting the same recorder reuses the existing portal session and opens a new PipeWire stream. Creating another recorder requests a new portal session. A restart timeout can leave the request pending, and `stop()` can cancel it. Dropping the receiver ends the session. After an X11 capture error, restore the display and call `start()` to reuse the receiver.
+
+`Monitor::video_recorder()` automatically requests persistent Wayland authorization
+on supported portals. After you select and share a display, XCap stores the
+restore token per executable path and monitor name under
+`$XDG_STATE_HOME/xcap/screencast` (default `~/.local/state/xcap/screencast`).
+A successful restore skips the picker on later launches. The portal may prompt
+again if it cannot restore authorization or state storage is unavailable.
 
 To verify stop and restart in a graphical session, run `cargo test --lib linux_recording_smoke -- --ignored`. On Wayland, select the first enumerated monitor.
 

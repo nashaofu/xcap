@@ -19,7 +19,7 @@ pub(super) fn is_session() -> bool {
         return false;
     }
     if session.eq_ignore_ascii_case("wayland") {
-        // Portal capture can work even without a directly accessible socket.
+        // The session type remains authoritative when the socket is inaccessible.
         return true;
     }
     if screencopy::has_inherited_socket() {

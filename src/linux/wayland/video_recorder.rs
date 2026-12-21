@@ -1,14 +1,22 @@
 use std::{
     borrow::Cow,
     cell::{Cell, OnceCell, RefCell},
-    io::Cursor,
+    env,
+    fs::{self, File, OpenOptions},
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{Cursor, ErrorKind, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, Weak, mpsc},
     thread,
     time::Duration,
 };
 
-use ashpd::desktop::screencast::{Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::{
+    PersistMode,
+    screencast::{Screencast, SelectSourcesOptions, SourceType},
+};
 
 use pipewire::{
     channel,
@@ -417,6 +425,83 @@ impl CaptureStream {
     }
 }
 
+fn restore_state_dir(monitor: &ImplMonitor) -> Option<PathBuf> {
+    let root = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".local/state"))
+        })?;
+    let executable = env::current_exe().ok()?;
+    let name = monitor.name().ok().filter(|name| !name.is_empty())?;
+    let mut key = DefaultHasher::new();
+    (executable, name).hash(&mut key);
+    Some(
+        root.join("xcap/screencast")
+            .join(format!("{:016x}", key.finish())),
+    )
+}
+
+fn lock_restore_state(directory: &Path) -> XCapResult<File> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(directory.join("screencast.lock"))?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)?;
+    Ok(lock)
+}
+
+fn read_restore_token(directory: &Path) -> XCapResult<Option<String>> {
+    match fs::read_to_string(directory.join("screencast.token")) {
+        Ok(token) => Ok(Some(token)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_restore_token(directory: &Path, token: Option<&str>) -> XCapResult<()> {
+    let path = directory.join("screencast.token");
+    if let Some(token) = token {
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(token.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_token_is_replaced_and_removed() -> XCapResult<()> {
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("monitor");
+    let _lock = lock_restore_state(&directory)?;
+    assert_eq!(read_restore_token(&directory)?, None);
+
+    save_restore_token(&directory, Some("first"))?;
+    save_restore_token(&directory, Some("second"))?;
+    assert_eq!(read_restore_token(&directory)?.as_deref(), Some("second"));
+
+    save_restore_token(&directory, None)?;
+    assert_eq!(read_restore_token(&directory)?, None);
+    Ok(())
+}
+
 impl WaylandVideoRecorder {
     pub fn new(monitor: ImplMonitor) -> XCapResult<(Self, FrameReceiver)> {
         let (delivery, mut receiver) = DeliveryGate::new(2, None, None);
@@ -431,16 +516,35 @@ impl WaylandVideoRecorder {
                 .await
                 .map_err(|e| XCapError::new(e.to_string()))?;
 
+            let state = if proxy.version() >= 4 {
+                restore_state_dir(&monitor).and_then(|directory| {
+                    match lock_restore_state(&directory)
+                        .and_then(|lock| Ok((lock, read_restore_token(&directory)?)))
+                    {
+                        Ok((lock, token)) => Some((directory, lock, token)),
+                        Err(error) => {
+                            log::debug!("Cannot read screencast restore state: {error}");
+                            None
+                        }
+                    }
+                })
+            } else {
+                None
+            };
+
             let session = proxy
                 .create_session(Default::default())
                 .await
                 .map_err(|e| XCapError::new(e.to_string()))?;
 
+            let mut options = SelectSourcesOptions::default().set_sources(SourceType::MONITOR);
+            if let Some((_, _, token)) = &state {
+                options = options
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                    .set_restore_token(token.as_deref());
+            }
             proxy
-                .select_sources(
-                    &session,
-                    SelectSourcesOptions::default().set_sources(SourceType::MONITOR),
-                )
+                .select_sources(&session, options)
                 .await
                 .map_err(|e| XCapError::new(e.to_string()))?
                 .response()
@@ -477,6 +581,11 @@ impl WaylandVideoRecorder {
             if let Some(error) = source_error {
                 let _ = session.close().await;
                 return Err(XCapError::new(error));
+            }
+            if let Some((directory, _, _)) = &state
+                && let Err(error) = save_restore_token(directory, response.restore_token())
+            {
+                log::debug!("Cannot save screencast restore state: {error}");
             }
             let remote = proxy
                 .open_pipe_wire_remote(&session, Default::default())

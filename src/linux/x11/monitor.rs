@@ -6,18 +6,21 @@ use xcb::{
         GetCrtcInfo, GetMonitors, GetOutputInfo, GetOutputProperty, GetScreenResources, Mode,
         ModeFlag, ModeInfo, MonitorInfoBuf, Output, Rotation,
     },
-    x::{ATOM_ANY, ATOM_RESOURCE_MANAGER, ATOM_STRING, CURRENT_TIME, GetProperty},
+    x::{
+        ATOM_ANY, ATOM_RESOURCE_MANAGER, ATOM_STRING, Atom, CURRENT_TIME, GetAtomName, GetProperty,
+        Window,
+    },
 };
 
 use crate::{XCapError, XCapResult};
 
-use super::connection::{
-    get_atom, get_current_screen_buf, get_monitor_info_buf, get_xcb_connection_and_index,
-};
+use super::connection::{find_atom, get_atom, get_xcb_connection_and_index, monitor_info};
 
 #[derive(Debug, Clone)]
 pub(crate) struct X11Monitor {
-    pub(super) output: Output,
+    pub(super) name: Atom,
+    pub(super) root: Window,
+    id: u32,
 }
 
 // Use the same global edge for adjacent monitors, including negative origins.
@@ -62,24 +65,35 @@ fn get_current_frequency(mode_infos: Vec<ModeInfo>, mode: Mode) -> f32 {
     }
 }
 
-fn get_scale_factor() -> XCapResult<f64> {
+fn get_scale_factor(root: Window) -> XCapResult<f64> {
     let (conn, _) = get_xcb_connection_and_index()?;
-
-    let screen_buf = get_current_screen_buf()?;
-
-    let get_property_cookie = conn.send_request(&GetProperty {
-        delete: false,
-        window: screen_buf.root(),
-        property: ATOM_RESOURCE_MANAGER,
-        r#type: ATOM_STRING,
-        long_offset: 0,
-        long_length: 16384,
-    });
-
-    let get_property_reply = conn.wait_for_reply(get_property_cookie)?;
-
-    let resources = String::from_utf8_lossy(get_property_reply.value());
-    xft_scale(&resources).ok_or_else(|| XCapError::new("Invalid or missing Xft.dpi"))
+    let read_scale = |window, property| -> XCapResult<Option<f64>> {
+        let reply = conn.wait_for_reply(conn.send_request(&GetProperty {
+            delete: false,
+            window,
+            property,
+            r#type: ATOM_STRING,
+            long_offset: 0,
+            long_length: 16384,
+        }))?;
+        Ok(xft_scale(&String::from_utf8_lossy(reply.value())))
+    };
+    if let Some(property) = find_atom(&conn, "SCREEN_RESOURCES")?
+        && let Some(scale) = read_scale(root, property)?
+    {
+        return Ok(scale);
+    }
+    if let Some(scale) = read_scale(root, ATOM_RESOURCE_MANAGER)? {
+        return Ok(scale);
+    }
+    // X resource managers normally store the display-wide database on screen 0.
+    if let Some(screen) = conn.get_setup().roots().next()
+        && screen.root() != root
+        && let Some(scale) = read_scale(screen.root(), ATOM_RESOURCE_MANAGER)?
+    {
+        return Ok(scale);
+    }
+    Ok(1.0)
 }
 
 fn xft_scale(resources: &str) -> Option<f64> {
@@ -158,14 +172,9 @@ fn get_rotation_frequency(mode_infos: Vec<ModeInfo>, output: &Output) -> XCapRes
     Ok((rotation, frequency))
 }
 
-fn get_mode_infos() -> XCapResult<Vec<ModeInfo>> {
+fn get_mode_infos(root: Window) -> XCapResult<Vec<ModeInfo>> {
     let (conn, _) = get_xcb_connection_and_index()?;
-
-    let screen_buf = get_current_screen_buf()?;
-
-    let get_screen_resources_cookie = conn.send_request(&GetScreenResources {
-        window: screen_buf.root(),
-    });
+    let get_screen_resources_cookie = conn.send_request(&GetScreenResources { window: root });
 
     let get_screen_resources_reply = conn.wait_for_reply(get_screen_resources_cookie)?;
 
@@ -222,22 +231,20 @@ impl X11Monitor {
     pub(crate) fn all() -> XCapResult<Vec<Self>> {
         let (conn, _) = get_xcb_connection_and_index()?;
 
-        let screen_buf = get_current_screen_buf()?;
-
-        let get_monitors_cookie = conn.send_request(&GetMonitors {
-            window: screen_buf.root(),
-            get_active: true,
-        });
-
-        let get_monitors_reply = conn.wait_for_reply(get_monitors_cookie)?;
-
-        let monitor_info_iterator = get_monitors_reply.monitors();
-
         let mut impl_monitors = Vec::new();
-
-        for monitor_info in monitor_info_iterator {
-            for &output in monitor_info.outputs() {
-                impl_monitors.push(Self { output });
+        for screen in conn.get_setup().roots() {
+            let root = screen.root();
+            let reply = conn.wait_for_reply(conn.send_request(&GetMonitors {
+                window: root,
+                get_active: true,
+            }))?;
+            for info in reply.monitors() {
+                let name = info.name();
+                let id = info
+                    .outputs()
+                    .first()
+                    .map_or_else(|| name.resource_id(), |output| output.resource_id());
+                impl_monitors.push(Self { name, root, id });
             }
         }
 
@@ -245,30 +252,39 @@ impl X11Monitor {
     }
 
     pub(crate) fn info(&self) -> XCapResult<MonitorInfoBuf> {
-        get_monitor_info_buf(self.output)
+        let (conn, _) = get_xcb_connection_and_index()?;
+        monitor_info(&conn, self.root, self.name)
     }
 
     pub(crate) fn id(&self) -> u32 {
-        self.output.resource_id()
+        self.id
     }
 
     pub(crate) fn name(&self) -> XCapResult<String> {
         let (conn, _) = get_xcb_connection_and_index()?;
+        let info = self.info()?;
+        let [output] = info.outputs() else {
+            let reply = conn.wait_for_reply(conn.send_request(&GetAtomName { atom: self.name }))?;
+            return Ok(String::from_utf8_lossy(reply.name().as_bytes()).into_owned());
+        };
         let request = conn.send_request(&GetOutputInfo {
-            output: self.output,
+            output: *output,
             config_timestamp: CURRENT_TIME,
         });
         let reply = conn.wait_for_reply(request)?;
         Ok(String::from_utf8_lossy(reply.name()).into_owned())
     }
 
-    pub(crate) fn scale() -> f64 {
-        get_scale_factor().unwrap_or(1.0)
+    pub(crate) fn scale(&self) -> f64 {
+        get_scale_factor(self.root).unwrap_or(1.0)
     }
 
     pub(crate) fn rotation_frequency(&self) -> XCapResult<(f32, f32)> {
-        let modes = get_mode_infos()?;
-        Ok(get_rotation_frequency(modes, &self.output).unwrap_or((0.0, 0.0)))
+        let info = self.info()?;
+        let [output] = info.outputs() else {
+            return Err(XCapError::NotSupported);
+        };
+        Ok(get_rotation_frequency(get_mode_infos(self.root)?, output).unwrap_or((0.0, 0.0)))
     }
 
     pub(crate) fn is_builtin(&self) -> XCapResult<bool> {
@@ -276,6 +292,10 @@ impl X11Monitor {
         if name.starts_with("eDP") || name.starts_with("LVDS") {
             return Ok(true);
         }
-        Ok(is_builtin_edid(&get_output_edid(self.output)?))
+        let info = self.info()?;
+        let [output] = info.outputs() else {
+            return Err(XCapError::NotSupported);
+        };
+        Ok(is_builtin_edid(&get_output_edid(*output)?))
     }
 }

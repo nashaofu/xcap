@@ -2,8 +2,8 @@ use image::RgbaImage;
 use xcb::{
     Connection, Xid, res,
     x::{
-        ATOM_ATOM, ATOM_CARDINAL, ATOM_NONE, ATOM_STRING, ATOM_WM_CLASS, ATOM_WM_NAME, Atom,
-        Drawable, GetGeometry, GetProperty, GetPropertyReply, QueryExtension, QueryPointer,
+        ATOM_ATOM, ATOM_CARDINAL, ATOM_NONE, ATOM_STRING, ATOM_WINDOW, ATOM_WM_CLASS, ATOM_WM_NAME,
+        Atom, Drawable, GetGeometry, GetProperty, GetPropertyReply, QueryExtension,
         TranslateCoordinates, Window,
     },
 };
@@ -12,7 +12,7 @@ use crate::{XCapError, XCapResult, platform::impl_monitor::ImplMonitor};
 
 use super::{
     capture::x11_capture,
-    connection::{get_atom, get_xcb_connection_and_index},
+    connection::{find_atom, get_atom, get_xcb_connection_and_index},
     monitor::X11Monitor,
 };
 
@@ -102,24 +102,7 @@ pub fn get_window_pid(window: &Window) -> XCapResult<u32> {
     Err(XCapError::new("Get window pid failed"))
 }
 
-fn get_active_window_id() -> XCapResult<u32> {
-    let (conn, _) = get_xcb_connection_and_index()?;
-    let active_window_atom = get_atom("_NET_ACTIVE_WINDOW")?;
-    let setup = conn.get_setup();
-
-    for screen in setup.roots() {
-        let root_window = screen.root();
-        let active_window_id =
-            get_window_property(root_window, active_window_atom, ATOM_NONE, 0, 4)?;
-        if let Some(&active_window_id) = active_window_id.value::<u32>().first() {
-            return Ok(active_window_id);
-        }
-    }
-
-    Err(XCapError::new("Get active window id failed"))
-}
-
-fn get_position_and_size(window: &Window) -> XCapResult<(i32, i32, u32, u32)> {
+fn get_position_and_size(window: &Window) -> XCapResult<(Window, i32, i32, u32, u32)> {
     let (conn, _) = get_xcb_connection_and_index()?;
     let get_geometry_cookie = conn.send_request(&GetGeometry {
         drawable: Drawable::Window(*window),
@@ -129,14 +112,15 @@ fn get_position_and_size(window: &Window) -> XCapResult<(i32, i32, u32, u32)> {
     let translate_coordinates_cookie = conn.send_request(&TranslateCoordinates {
         dst_window: get_geometry_reply.root(),
         src_window: *window,
-        src_x: get_geometry_reply.x(),
-        src_y: get_geometry_reply.y(),
+        src_x: 0,
+        src_y: 0,
     });
     let translate_coordinates_reply = conn.wait_for_reply(translate_coordinates_cookie)?;
 
     Ok((
-        (translate_coordinates_reply.dst_x() - get_geometry_reply.x()) as i32,
-        (translate_coordinates_reply.dst_y() - get_geometry_reply.y()) as i32,
+        get_geometry_reply.root(),
+        i32::from(translate_coordinates_reply.dst_x()),
+        i32::from(translate_coordinates_reply.dst_y()),
         get_geometry_reply.width() as u32,
         get_geometry_reply.height() as u32,
     ))
@@ -184,24 +168,19 @@ impl X11Window {
         for screen in setup.roots() {
             let root_window = screen.root();
 
-            let query_pointer_cookie = conn.send_request(&QueryPointer {
-                window: root_window,
-            });
-            let query_pointer_reply = match conn.wait_for_reply(query_pointer_cookie) {
-                Ok(query_pointer_reply) => query_pointer_reply,
-                _ => continue,
-            };
-
-            if query_pointer_reply.same_screen() {
-                let list_window_reply =
-                    match get_window_property(root_window, client_list_atom, ATOM_NONE, 0, 1024) {
-                        Ok(list_window_reply) => list_window_reply,
-                        _ => continue,
-                    };
-
-                for &window in list_window_reply.value::<Window>() {
-                    impl_windows.push(Self::new(window));
+            let mut offset = 0;
+            loop {
+                let reply =
+                    get_window_property(root_window, client_list_atom, ATOM_WINDOW, offset, 1024)?;
+                if reply.format() != 32 {
+                    break;
                 }
+                let windows = reply.value::<Window>();
+                impl_windows.extend(windows.iter().copied().map(Self::new));
+                if reply.bytes_after() == 0 || windows.is_empty() {
+                    break;
+                }
+                offset += windows.len() as u32;
             }
         }
 
@@ -237,50 +216,50 @@ impl X11Window {
     }
 
     pub fn title(&self) -> XCapResult<String> {
-        // First try _NET_WM_NAME with UTF8_STRING type
-        let net_wm_name_atom = get_atom("_NET_WM_NAME")?;
-        let utf8_string_atom = get_atom("UTF8_STRING")?;
-        let get_title_reply =
-            get_window_property(self.window, net_wm_name_atom, utf8_string_atom, 0, 1024)?;
-        let title = String::from_utf8_lossy(get_title_reply.value()).into_owned();
-
-        // If _NET_WM_NAME is empty, fall back to WM_NAME with COMPOUND_TEXT type
-        if title.is_empty() {
-            let compound_text_atom = get_atom("COMPOUND_TEXT")?;
-            let get_title_reply =
-                get_window_property(self.window, ATOM_WM_NAME, compound_text_atom, 0, 1024)?;
-            let title = String::from_utf8_lossy(get_title_reply.value()).into_owned();
-
-            // If both are empty, try to get the parent window
-            if title.is_empty() {
-                let (conn, _) = get_xcb_connection_and_index()?;
-                let query_tree_cookie = conn.send_request(&xcb::x::QueryTree {
-                    window: self.window,
-                });
-                if let Ok(query_tree_reply) = conn.wait_for_reply(query_tree_cookie) {
-                    let parent = query_tree_reply.parent();
-                    if parent.resource_id() != 0 {
-                        // Try to get title from parent window
-                        let parent_window = X11Window::new(parent);
-                        return parent_window.title();
-                    }
+        let mut window = self.window;
+        let mut visited = std::collections::HashSet::new();
+        let (conn, _) = get_xcb_connection_and_index()?;
+        let utf8 = find_atom(&conn, "UTF8_STRING")?;
+        let net_wm_name = find_atom(&conn, "_NET_WM_NAME")?;
+        while visited.insert(window) {
+            if let (Some(property), Some(encoding)) = (net_wm_name, utf8) {
+                let reply = get_window_property(window, property, encoding, 0, 1024)?;
+                if reply.format() == 8 && !reply.value::<u8>().is_empty() {
+                    return Ok(String::from_utf8_lossy(reply.value()).into_owned());
                 }
             }
 
-            return Ok(title);
-        }
+            let reply = get_window_property(window, ATOM_WM_NAME, ATOM_NONE, 0, 1024)?;
+            if reply.format() == 8 && !reply.value::<u8>().is_empty() {
+                let bytes = reply.value::<u8>();
+                if reply.r#type() == ATOM_STRING {
+                    return Ok(bytes.iter().copied().map(char::from).collect());
+                }
+                if Some(reply.r#type()) == utf8 || bytes.is_ascii() && !bytes.contains(&0x1b) {
+                    return Ok(String::from_utf8_lossy(bytes).into_owned());
+                }
+                return Err(XCapError::NotSupported);
+            }
 
-        Ok(title)
+            let tree = conn.wait_for_reply(conn.send_request(&xcb::x::QueryTree { window }))?;
+            window = tree.parent();
+            if window.resource_id() == 0 {
+                break;
+            }
+        }
+        Ok(String::new())
     }
 
     pub fn current_monitor(&self) -> XCapResult<ImplMonitor> {
-        let impl_monitors = X11Monitor::all()?;
+        let (root, x, y, width, height) = get_position_and_size(&self.window)?;
+        let impl_monitors: Vec<_> = X11Monitor::all()?
+            .into_iter()
+            .filter(|monitor| monitor.root == root)
+            .collect();
         let mut find_result = impl_monitors
             .first()
             .ok_or(XCapError::new("Get screen info failed"))?
             .to_owned();
-
-        let (x, y, width, height) = get_position_and_size(&self.window)?;
 
         let (x, y, width, height) = (
             i64::from(x),
@@ -318,13 +297,13 @@ impl X11Window {
     }
 
     pub fn x(&self) -> XCapResult<i32> {
-        let (x, _, _, _) = get_position_and_size(&self.window)?;
+        let (_, x, _, _, _) = get_position_and_size(&self.window)?;
 
         Ok(x)
     }
 
     pub fn y(&self) -> XCapResult<i32> {
-        let (_, y, _, _) = get_position_and_size(&self.window)?;
+        let (_, _, y, _, _) = get_position_and_size(&self.window)?;
 
         Ok(y)
     }
@@ -343,13 +322,13 @@ impl X11Window {
     }
 
     pub fn width(&self) -> XCapResult<u32> {
-        let (_, _, width, _) = get_position_and_size(&self.window)?;
+        let (_, _, _, width, _) = get_position_and_size(&self.window)?;
 
         Ok(width)
     }
 
     pub fn height(&self) -> XCapResult<u32> {
-        let (_, _, _, height) = get_position_and_size(&self.window)?;
+        let (_, _, _, _, height) = get_position_and_size(&self.window)?;
 
         Ok(height)
     }
@@ -366,13 +345,18 @@ impl X11Window {
     }
 
     pub fn is_focused(&self) -> XCapResult<bool> {
-        let active_window_id = get_active_window_id()?;
-
-        Ok(active_window_id == self.id()?)
+        let (conn, _) = get_xcb_connection_and_index()?;
+        let tree = conn.wait_for_reply(conn.send_request(&xcb::x::QueryTree {
+            window: self.window,
+        }))?;
+        let atom = get_atom("_NET_ACTIVE_WINDOW")?;
+        let reply = get_window_property(tree.root(), atom, ATOM_WINDOW, 0, 1)?;
+        Ok(reply.format() == 32 && reply.value::<Window>().first() == Some(&self.window))
     }
 
     pub fn capture_image(&self) -> XCapResult<RgbaImage> {
-        x11_capture(self.window, 0, 0, self.width()?, self.height()?)
+        let (_, _, _, width, height) = get_position_and_size(&self.window)?;
+        x11_capture(self.window, 0, 0, width, height)
     }
 }
 

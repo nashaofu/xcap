@@ -1,45 +1,21 @@
 use image::RgbaImage;
 use xcb::{
     Connection,
-    x::{Drawable, GetImage, ImageFormat, ImageOrder, Window},
+    x::{
+        Drawable, GetImage, GetWindowAttributes, ImageFormat, ImageOrder, QueryColors, VisualClass,
+        Window,
+    },
 };
 
 use crate::error::{XCapError, XCapResult};
 
-use super::{
-    connection::get_current_screen_buf,
-    monitor::{X11Monitor, logical_axis},
-};
+use super::monitor::{X11Monitor, logical_axis};
 
-fn get_pixel8_rgba(bytes: &[u8], index: usize, _: ImageOrder) -> (u8, u8, u8, u8) {
-    let pixel = bytes[index];
-    let r = (pixel >> 6) as f32 / 3.0 * 255.0;
-    let g = ((pixel >> 2) & 7) as f32 / 7.0 * 255.0;
-    let b = (pixel & 3) as f32 / 3.0 * 255.0;
-
-    (r as u8, g as u8, b as u8, 255)
-}
-
-fn get_pixel16_rgba(bytes: &[u8], index: usize, bit_order: ImageOrder) -> (u8, u8, u8, u8) {
-    let pixel = if bit_order == ImageOrder::LsbFirst {
-        bytes[index] as u16 | ((bytes[index + 1] as u16) << 8)
-    } else {
-        ((bytes[index] as u16) << 8) | bytes[index + 1] as u16
-    };
-
-    let r = (pixel >> 11) as f32 / 31.0 * 255.0;
-    let g = ((pixel >> 5) & 63) as f32 / 63.0 * 255.0;
-    let b = (pixel & 31) as f32 / 31.0 * 255.0;
-
-    (r as u8, g as u8, b as u8, 255)
-}
-
-fn get_pixel24_32_rgba(bytes: &[u8], index: usize, bit_order: ImageOrder) -> (u8, u8, u8, u8) {
-    if bit_order == ImageOrder::LsbFirst {
-        (bytes[index + 2], bytes[index + 1], bytes[index], 255)
-    } else {
-        (bytes[index], bytes[index + 1], bytes[index + 2], 255)
-    }
+fn color_component(pixel: u32, mask: u32) -> u8 {
+    let shift = mask.trailing_zeros();
+    let value = u64::from((pixel & mask) >> shift);
+    let max = u64::from(mask >> shift);
+    ((value * 255 + max / 2) / max) as u8
 }
 
 pub fn x11_capture(
@@ -91,16 +67,37 @@ pub(super) fn capture_on(
         .find(|item| item.depth() == depth)
         .ok_or(XCapError::new("Not found pixmap format"))?;
 
-    let bytes_per_pixel = match (depth, pixmap_format.bits_per_pixel()) {
-        (8, 8) => 1,
-        (16, 16) => 2,
-        (24, 24) => 3,
-        (24 | 32, 32) => 4,
-        _ => {
-            return Err(XCapError::new(format!(
-                "Unsupported X11 pixel format for depth {depth}"
-            )));
+    let bytes_per_pixel = match pixmap_format.bits_per_pixel() {
+        bits @ (8 | 16 | 24 | 32) => usize::from(bits / 8),
+        _ => return Err(XCapError::NotSupported),
+    };
+    let visual = setup
+        .roots()
+        .flat_map(|screen| screen.allowed_depths())
+        .flat_map(|depth| depth.visuals())
+        .find(|visual| visual.visual_id() == get_image_reply.visual())
+        .ok_or_else(|| XCapError::new("Missing X11 image visual"))?;
+    let masks = [visual.red_mask(), visual.green_mask(), visual.blue_mask()];
+    let palette = if visual.class() == VisualClass::TrueColor {
+        if masks.contains(&0) {
+            return Err(XCapError::NotSupported);
         }
+        None
+    } else if bytes_per_pixel == 1 && depth <= 8 {
+        let attributes = conn.wait_for_reply(conn.send_request(&GetWindowAttributes { window }))?;
+        let pixels: Vec<_> = (0..1_u32 << depth).collect();
+        let reply = conn.wait_for_reply(conn.send_request(&QueryColors {
+            cmap: attributes.colormap(),
+            pixels: &pixels,
+        }))?;
+        let colors: Vec<_> = reply
+            .colors()
+            .iter()
+            .map(|color| [color.red(), color.green(), color.blue()].map(|value| (value >> 8) as u8))
+            .collect();
+        Some(colors)
+    } else {
+        return Err(XCapError::NotSupported);
     };
     let bit_order = setup.image_byte_order();
     let scanline_pad = usize::from(pixmap_format.scanline_pad()) / 8;
@@ -116,19 +113,27 @@ pub(super) fn capture_on(
         .checked_mul(height as usize)
         .and_then(|count| count.checked_mul(4))
         .ok_or_else(|| XCapError::new("X11 image size overflow"))?;
-    let get_pixel_rgba: fn(&[u8], usize, ImageOrder) -> (u8, u8, u8, u8) = match depth {
-        8 => get_pixel8_rgba,
-        16 => get_pixel16_rgba,
-        _ => get_pixel24_32_rgba,
-    };
     let mut rgba = Vec::new();
     rgba.try_reserve_exact(rgba_len).map_err(XCapError::new)?;
     for row in bytes[..length].chunks_exact(stride) {
-        for x in 0..width as usize {
-            let offset = x * bytes_per_pixel
-                + usize::from(bytes_per_pixel == 4 && bit_order == ImageOrder::MsbFirst);
-            let (r, g, b, a) = get_pixel_rgba(row, offset, bit_order);
-            rgba.extend_from_slice(&[r, g, b, a]);
+        for bytes in row[..width as usize * bytes_per_pixel].chunks_exact(bytes_per_pixel) {
+            if let Some(colors) = &palette {
+                let [r, g, b] = *colors
+                    .get(usize::from(bytes[0]))
+                    .ok_or_else(|| XCapError::new("Missing X11 colormap entry"))?;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+                continue;
+            }
+            let mut pixel = [0; 4];
+            let value = if bit_order == ImageOrder::LsbFirst {
+                pixel[..bytes_per_pixel].copy_from_slice(bytes);
+                u32::from_le_bytes(pixel)
+            } else {
+                pixel[4 - bytes_per_pixel..].copy_from_slice(bytes);
+                u32::from_be_bytes(pixel)
+            };
+            let [r, g, b] = masks.map(|mask| color_component(value, mask));
+            rgba.extend_from_slice(&[r, g, b, 255]);
         }
     }
 
@@ -229,9 +234,8 @@ pub(crate) fn capture_monitor(
     region: Option<[u32; 4]>,
 ) -> XCapResult<RgbaImage> {
     let info = monitor.info()?;
-    let screen = get_current_screen_buf()?;
     let (x, y, width, height) = if let Some([x, y, width, height]) = region {
-        let scale = X11Monitor::scale();
+        let scale = monitor.scale();
         let (x, width) = physical_axis(x, width, info.x(), info.width(), scale)?;
         let (y, height) = physical_axis(y, height, info.y(), info.height(), scale)?;
         (x, y, width, height)
@@ -239,7 +243,7 @@ pub(crate) fn capture_monitor(
         (0, 0, info.width().into(), info.height().into())
     };
     x11_capture(
-        screen.root(),
+        monitor.root,
         i32::from(info.x()) + x,
         i32::from(info.y()) + y,
         width,
