@@ -1,6 +1,10 @@
-use std::{collections::HashMap, io::SeekFrom, os::fd::AsFd, time::Duration};
+use std::{collections::HashMap, fs::File, io::SeekFrom, os::fd::AsFd, time::Duration};
 
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
+use rustix::fs::{MemfdFlags, memfd_create};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
+    net::unix::pipe,
+};
 use uuid::Uuid;
 use zbus::zvariant::{Fd, OwnedFd, OwnedValue, Value};
 
@@ -15,19 +19,40 @@ pub async fn window(
         .method_timeout(Duration::from_secs(5))
         .build()
         .await?;
-    let raw = tempfile::tempfile()?;
-    let options = HashMap::from([("native-resolution", Value::from(true))]);
-    let metadata: HashMap<String, OwnedValue> = capture_connection
-        .call_method(
-            Some(super::service::KWIN),
-            "/org/kde/KWin/ScreenShot2",
-            Some(SCREENSHOT),
-            "CaptureWindow",
-            &(handle.braced().to_string(), options, Fd::from(raw.as_fd())),
+    let (writer, reader) = pipe::pipe()?;
+    let writer = writer.into_blocking_fd()?;
+    let mut reader = reader.take(MAX_IMAGE_BYTES + 1);
+    let capture = async move {
+        let options = HashMap::from([("native-resolution", Value::from(true))]);
+        let reply = capture_connection
+            .call_method(
+                Some(super::service::KWIN),
+                "/org/kde/KWin/ScreenShot2",
+                Some(SCREENSHOT),
+                "CaptureWindow",
+                &(
+                    handle.braced().to_string(),
+                    options,
+                    Fd::from(writer.as_fd()),
+                ),
+            )
+            .await?;
+        // Drop our write end so that KWin closing its copy produces EOF.
+        drop(writer);
+        Ok::<HashMap<String, OwnedValue>, Box<dyn std::error::Error + Send + Sync>>(
+            reply.body().deserialize()?,
         )
-        .await?
-        .body()
-        .deserialize()?;
+    };
+    let read_pixels = async {
+        let mut pixels = Vec::new();
+        reader.read_to_end(&mut pixels).await?;
+        if pixels.len() as u64 > MAX_IMAGE_BYTES {
+            return Err("Screenshot exceeds the size limit".into());
+        }
+        Ok(pixels)
+    };
+    // Drain the pipe while the D-Bus request is in flight.
+    let (metadata, mut raw) = tokio::try_join!(capture, read_pixels)?;
 
     let field = |key| -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
         Ok(u32::try_from(
@@ -50,19 +75,13 @@ pub async fn window(
         return Err("Invalid screenshot dimensions or pixel format".into());
     }
 
-    // KWin returns the metadata before its worker finishes writing the pixels.
-    // A regular file lets the worker write without waiting for a pipe reader.
-    let mut reader = tokio::fs::File::from_std(raw);
-    let length = u64::from(source_stride) * u64::from(height);
-    while reader.metadata().await?.len() < length {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    if raw.len() as u64 != u64::from(source_stride) * u64::from(height) {
+        return Err("Screenshot byte count does not match its dimensions".into());
     }
-    reader.seek(SeekFrom::Start(0)).await?;
 
-    let mut output = BufWriter::new(tokio::fs::File::from_std(tempfile::tempfile()?));
-    let mut row = vec![0; source_stride as usize];
-    for _ in 0..height {
-        reader.read_exact(&mut row).await?;
+    let fd = memfd_create("xcap-kwin-screenshot", MemfdFlags::CLOEXEC)?;
+    let mut output = BufWriter::new(tokio::fs::File::from_std(File::from(fd)));
+    for row in raw.chunks_exact_mut(source_stride as usize) {
         let pixels = &mut row[..stride as usize];
         for pixel in pixels.as_chunks_mut::<4>().0 {
             let [alpha, red, green, blue] = u32::from_ne_bytes(*pixel).to_be_bytes();

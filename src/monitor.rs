@@ -136,7 +136,6 @@ impl Monitor {
     /// If capture fails, the receiver reports disconnection and the recorder can be restarted.
     /// The Wayland portal path requests screen sharing when creating the recorder.
     /// The first request usually prompts the user to select and share the monitor.
-    /// When the portal grants persistent authorization, later requests can restore it.
     /// Stopping and restarting the same recorder reuses the existing portal session.
     pub fn video_recorder(&self) -> XCapResult<(VideoRecorder, FrameReceiver)> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]

@@ -7,9 +7,8 @@ description = "KWin backend for the XCap desktop bridge"
 
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 serde = { version = "1", features = ["derive"] }
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "fs"] }
 serde_json = "1"
-tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = "1"
 wayland-client = "0.31.15"
