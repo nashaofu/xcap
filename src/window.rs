@@ -67,6 +67,8 @@ impl Window {
     /// can return an error if the window does not respond in time. Keep the
     /// window's owning thread free to process messages. Windows ignores the
     /// timeout when the caller and the window share a message queue.
+    /// If the title keeps growing during the read, this method can return
+    /// an error after a limited number of retries.
     pub fn title(&self) -> XCapResult<String> {
         self.impl_window.title()
     }
