@@ -17,7 +17,7 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::HWND,
+        Foundation::{E_INVALIDARG, HWND},
         Graphics::{
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_TEXTURE2D_DESC, ID3D11Device,
@@ -30,6 +30,7 @@ use windows::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
+        UI::WindowsAndMessaging::{GW_OWNER, GetWindow},
     },
     core::{IInspectable, Interface, Ref, factory},
 };
@@ -387,6 +388,13 @@ pub(super) fn capture_monitor(
     }
 }
 
+fn should_fallback_to_gdi_for_owned_window(hwnd: HWND, error: &windows::core::Error) -> bool {
+    if error.code() != E_INVALIDARG {
+        return false;
+    }
+    unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
+}
+
 pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let mut window_items = WINDOW_GRAPHICS_CAPTURE_ITEM.lock()?;
@@ -394,7 +402,18 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
     if let Some(item) = window_items.get(&key) {
         wgc_capture(item, None)
     } else {
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
+        let item: GraphicsCaptureItem = match unsafe { interop.CreateForWindow(hwnd) } {
+            Ok(item) => item,
+            Err(error) if should_fallback_to_gdi_for_owned_window(hwnd, &error) => {
+                drop(window_items);
+                log::debug!(
+                    "WGC CreateForWindow returned E_INVALIDARG for owned window {:?}; falling back to GDI PrintWindow",
+                    hwnd
+                );
+                return super::gdi::capture_window(hwnd);
+            }
+            Err(error) => return Err(error.into()),
+        };
         window_items.insert(key, item.clone());
         wgc_capture(&item, None)
     }
@@ -463,5 +482,20 @@ mod tests {
         };
         assert!(error.to_string().contains("within 3 seconds"));
         assert!(error.to_string().ends_with("failed frame"));
+    }
+
+    #[test]
+    fn owned_window_gdi_fallback_requires_e_invalidarg_and_valid_owner() {
+        let access_denied =
+            windows::core::Error::from_hresult(windows::core::HRESULT(0x80070005u32 as i32));
+        assert!(!should_fallback_to_gdi_for_owned_window(
+            HWND(std::ptr::null_mut()),
+            &access_denied
+        ));
+        let invalid_arg = windows::core::Error::from_hresult(E_INVALIDARG);
+        assert!(!should_fallback_to_gdi_for_owned_window(
+            HWND(std::ptr::null_mut()),
+            &invalid_arg
+        ));
     }
 }

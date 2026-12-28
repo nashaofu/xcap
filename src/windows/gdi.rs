@@ -28,9 +28,7 @@ use windows::{
                 DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
                 PROCESS_PER_MONITOR_DPI_AWARE,
             },
-            WindowsAndMessaging::{
-                GetClassNameW, GetDesktopWindow, GetWindowRect, GetWindowThreadProcessId,
-            },
+            WindowsAndMessaging::{GetClassNameW, GetWindowRect, GetWindowThreadProcessId},
         },
     },
     core::{HRESULT, s, w},
@@ -151,7 +149,9 @@ fn delete_bitmap_object(val: HBITMAP) {
     }
 }
 
+#[cfg(not(feature = "wgc"))]
 pub(super) fn capture_monitor(x: i32, y: i32, width: i32, height: i32) -> XCapResult<RgbaImage> {
+    use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
     unsafe {
         let hwnd = GetDesktopWindow();
         let scope_guard_hdc_desktop_window = guard(GetWindowDC(Some(hwnd)), |val| {
