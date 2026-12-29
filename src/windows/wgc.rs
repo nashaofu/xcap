@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ffi::c_void,
     sync::{
         LazyLock, Mutex,
         mpsc::{Receiver, RecvTimeoutError, channel},
@@ -17,7 +18,7 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::{E_INVALIDARG, HWND},
+        Foundation::{E_INVALIDARG, HWND, LPARAM, WPARAM},
         Graphics::{
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_TEXTURE2D_DESC, ID3D11Device,
@@ -26,11 +27,17 @@ use windows::{
             Dxgi::IDXGIDevice,
             Gdi::HMONITOR,
         },
-        System::WinRT::{
-            Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
-            Graphics::Capture::IGraphicsCaptureItemInterop,
+        System::{
+            Threading::{GetCurrentProcessId, GetCurrentThreadId},
+            WinRT::{
+                Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
+                Graphics::Capture::IGraphicsCaptureItemInterop,
+            },
         },
-        UI::WindowsAndMessaging::{GW_OWNER, GetWindow},
+        UI::WindowsAndMessaging::{
+            GW_OWNER, GetWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+            SendMessageTimeoutW, WM_NULL,
+        },
     },
     core::{IInspectable, Interface, Ref, factory},
 };
@@ -388,11 +395,91 @@ pub(super) fn capture_monitor(
     }
 }
 
+const OWNED_WINDOW_GDI_FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+const OWNED_WINDOW_RESPONSIVENESS_TIMEOUT_MS: u32 = 500;
+
 fn should_fallback_to_gdi_for_owned_window(hwnd: HWND, error: &windows::core::Error) -> bool {
     if error.code() != E_INVALIDARG {
         return false;
     }
     unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
+}
+
+fn run_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    task: impl FnOnce() -> XCapResult<T> + Send + 'static,
+) -> XCapResult<T> {
+    let (sender, receiver) = channel();
+    std::thread::Builder::new()
+        .name("xcap-gdi-fallback".to_string())
+        .spawn(move || {
+            let _ = sender.send(task());
+        })
+        .map_err(|error| XCapError::new(format!("Failed to spawn GDI fallback thread: {error}")))?;
+
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(XCapError::new(format!(
+            "GDI PrintWindow fallback for owned window timed out after {timeout:?}"
+        ))),
+        Err(RecvTimeoutError::Disconnected) => Err(XCapError::new(
+            "GDI PrintWindow fallback thread disconnected before returning an image",
+        )),
+    }
+}
+
+fn capture_owned_window_via_gdi(hwnd: HWND, timeout: Duration) -> XCapResult<RgbaImage> {
+    let mut pid = 0;
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if owner_tid == 0 {
+        return Err(windows::core::Error::from_thread().into());
+    }
+
+    let current_pid = unsafe { GetCurrentProcessId() };
+    if pid == current_pid && owner_tid == unsafe { GetCurrentThreadId() } {
+        // Same-thread capture cannot stall on another process and must stay on
+        // the owning thread so `gdi::capture_window` keeps PrintWindow enabled.
+        return super::gdi::capture_window(hwnd);
+    }
+
+    let start = Instant::now();
+    if pid != current_pid {
+        // Fast-fail if the remote UI thread is hung or waiting on the caller
+        // without spawning a blocked worker thread.
+        let probe_timeout_ms = timeout
+            .as_millis()
+            .min(u128::from(OWNED_WINDOW_RESPONSIVENESS_TIMEOUT_MS))
+            as u32;
+        let mut response = 0usize;
+        let responded = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                probe_timeout_ms,
+                Some(&mut response),
+            )
+        };
+        if responded.0 == 0 {
+            return Err(XCapError::new(
+                "Target owned window did not respond before GDI PrintWindow fallback",
+            ));
+        }
+    }
+
+    let remaining = timeout.saturating_sub(start.elapsed());
+    if remaining.is_zero() {
+        return Err(XCapError::new(format!(
+            "GDI PrintWindow fallback for owned window timed out after {timeout:?}"
+        )));
+    }
+
+    let raw_hwnd = hwnd.0 as usize;
+    run_with_timeout(remaining, move || {
+        super::gdi::capture_window(HWND(raw_hwnd as *mut c_void))
+    })
 }
 
 pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
@@ -410,7 +497,7 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
                     "WGC CreateForWindow returned E_INVALIDARG for owned window {:?}; falling back to GDI PrintWindow",
                     hwnd
                 );
-                return super::gdi::capture_window(hwnd);
+                return capture_owned_window_via_gdi(hwnd, OWNED_WINDOW_GDI_FALLBACK_TIMEOUT);
             }
             Err(error) => return Err(error.into()),
         };
@@ -486,16 +573,100 @@ mod tests {
 
     #[test]
     fn owned_window_gdi_fallback_requires_e_invalidarg_and_valid_owner() {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+            },
+            core::w,
+        };
+
         let access_denied =
             windows::core::Error::from_hresult(windows::core::HRESULT(0x80070005u32 as i32));
+        let invalid_arg = windows::core::Error::from_hresult(E_INVALIDARG);
+
         assert!(!should_fallback_to_gdi_for_owned_window(
             HWND(std::ptr::null_mut()),
             &access_denied
         ));
-        let invalid_arg = windows::core::Error::from_hresult(E_INVALIDARG);
         assert!(!should_fallback_to_gdi_for_owned_window(
             HWND(std::ptr::null_mut()),
             &invalid_arg
         ));
+
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("xcap-test-owner"),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("failed to create hidden owner window");
+        let _owner_guard = guard(owner, |hwnd| {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        });
+
+        let owned = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("xcap-test-owned"),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                Some(owner),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("failed to create hidden owned window");
+        let _owned_guard = guard(owned, |hwnd| {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        });
+
+        assert_eq!(unsafe { GetWindow(owned, GW_OWNER) }.ok(), Some(owner));
+        assert!(should_fallback_to_gdi_for_owned_window(owned, &invalid_arg));
+        assert!(!should_fallback_to_gdi_for_owned_window(
+            owned,
+            &access_denied
+        ));
+        assert!(!should_fallback_to_gdi_for_owned_window(
+            owner,
+            &invalid_arg
+        ));
+    }
+
+    #[test]
+    fn owned_window_gdi_fallback_bounds_wait_time() {
+        let fast = run_with_timeout(Duration::from_secs(1), || Ok(42u32));
+        assert_eq!(fast.unwrap(), 42);
+
+        let (release_tx, release_rx) = channel::<()>();
+        let started = Instant::now();
+        let Err(error) = run_with_timeout(Duration::from_millis(25), move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            Ok(())
+        }) else {
+            panic!("expected slow fallback task to time out");
+        };
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+
+        assert!(error.to_string().contains("timed out"));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "fallback wait was not bounded: {elapsed:?}"
+        );
     }
 }
