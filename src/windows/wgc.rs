@@ -403,7 +403,7 @@ static ACTIVE_GDI_FALLBACKS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mut
 fn reserve_gdi_fallback(
     active: &Mutex<HashSet<usize>>,
     hwnd: usize,
-) -> XCapResult<impl Drop + Send + '_> {
+) -> XCapResult<Option<impl Drop + Send + '_>> {
     let mut windows = active.lock()?;
     if windows.contains(&hwnd) {
         return Err(XCapError::new(
@@ -411,15 +411,15 @@ fn reserve_gdi_fallback(
         ));
     }
     if windows.len() >= MAX_ACTIVE_GDI_FALLBACKS {
-        return Err(XCapError::new("Too many GDI fallbacks are already running"));
+        return Ok(None);
     }
     windows.insert(hwnd);
-    Ok(guard(hwnd, |hwnd| {
+    Ok(Some(guard(hwnd, |hwnd| {
         active
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&hwnd);
-    }))
+    })))
 }
 
 fn should_fallback_to_gdi_for_owned_window(hwnd: HWND, error: &windows::core::Error) -> bool {
@@ -453,46 +453,48 @@ fn run_with_timeout<T: Send + 'static>(
 }
 
 fn capture_owned_window_via_gdi(hwnd: HWND, timeout: Duration) -> XCapResult<RgbaImage> {
-    let raw_hwnd = hwnd.0 as usize;
-    let reservation = reserve_gdi_fallback(&ACTIVE_GDI_FALLBACKS, raw_hwnd)?;
     let mut pid = 0;
     let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if owner_tid == 0 {
         return Err(windows::core::Error::from_thread().into());
     }
 
-    let current_pid = unsafe { GetCurrentProcessId() };
-    if pid == current_pid && owner_tid == unsafe { GetCurrentThreadId() } {
-        // Same-thread capture cannot stall on another process and must stay on
-        // the owning thread so `gdi::capture_window` keeps PrintWindow enabled.
-        return super::gdi::capture_window(hwnd);
+    if pid == unsafe { GetCurrentProcessId() } {
+        if owner_tid == unsafe { GetCurrentThreadId() } {
+            return super::gdi::capture_window(hwnd);
+        }
+        return super::gdi::copy_window_dc(hwnd);
     }
 
+    let raw_hwnd = hwnd.0 as usize;
+    let Some(reservation) = reserve_gdi_fallback(&ACTIVE_GDI_FALLBACKS, raw_hwnd)? else {
+        // A stalled PrintWindow can hold its slot indefinitely. Use the window
+        // DC when no slot is available so unrelated windows can still be captured.
+        return super::gdi::copy_window_dc(hwnd);
+    };
+
     let start = Instant::now();
-    if pid != current_pid {
-        // Fast-fail if the remote UI thread is hung or waiting on the caller
-        // without spawning a blocked worker thread.
-        let probe_timeout_ms = timeout
-            .as_millis()
-            .min(u128::from(OWNED_WINDOW_RESPONSIVENESS_TIMEOUT_MS))
-            as u32;
-        let mut response = 0usize;
-        let responded = unsafe {
-            SendMessageTimeoutW(
-                hwnd,
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                probe_timeout_ms,
-                Some(&mut response),
-            )
-        };
-        if responded.0 == 0 {
-            return Err(XCapError::new(
-                "Target owned window did not respond before GDI PrintWindow fallback",
-            ));
-        }
+    // Fast-fail if the remote UI thread is hung or waiting on the caller
+    // without spawning a blocked worker thread.
+    let probe_timeout_ms = timeout
+        .as_millis()
+        .min(u128::from(OWNED_WINDOW_RESPONSIVENESS_TIMEOUT_MS)) as u32;
+    let mut response = 0usize;
+    let responded = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            probe_timeout_ms,
+            Some(&mut response),
+        )
+    };
+    if responded.0 == 0 {
+        return Err(XCapError::new(
+            "Target owned window did not respond before GDI PrintWindow fallback",
+        ));
     }
 
     let remaining = timeout.saturating_sub(start.elapsed());
@@ -683,10 +685,18 @@ mod tests {
 
         assert!(reserve_gdi_fallback(&active, 0).is_err());
         reservations.push(reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS - 1).unwrap());
-        assert!(reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS).is_err());
+        assert!(
+            reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS)
+                .unwrap()
+                .is_none()
+        );
 
         drop(reservations.pop());
-        assert!(reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS - 1).is_ok());
+        assert!(
+            reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS - 1)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -697,7 +707,7 @@ mod tests {
 
         let (release_tx, release_rx) = channel::<()>();
         let (finished_tx, finished_rx) = channel::<()>();
-        let reservation = reserve_gdi_fallback(&ACTIVE, 1).unwrap();
+        let reservation = reserve_gdi_fallback(&ACTIVE, 1).unwrap().unwrap();
         let started = Instant::now();
         let Err(error) = run_with_timeout(Duration::from_millis(25), move || {
             let _ = release_rx.recv();
@@ -711,7 +721,7 @@ mod tests {
         assert!(reserve_gdi_fallback(&ACTIVE, 1).is_err());
         let _ = release_tx.send(());
         finished_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(reserve_gdi_fallback(&ACTIVE, 1).is_ok());
+        assert!(reserve_gdi_fallback(&ACTIVE, 1).unwrap().is_some());
 
         assert!(error.to_string().contains("timed out"));
         assert!(
