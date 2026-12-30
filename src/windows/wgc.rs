@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     sync::{
         LazyLock, Mutex,
@@ -397,6 +397,30 @@ pub(super) fn capture_monitor(
 
 const OWNED_WINDOW_GDI_FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 const OWNED_WINDOW_RESPONSIVENESS_TIMEOUT_MS: u32 = 500;
+const MAX_ACTIVE_GDI_FALLBACKS: usize = 4;
+static ACTIVE_GDI_FALLBACKS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
+
+fn reserve_gdi_fallback(
+    active: &Mutex<HashSet<usize>>,
+    hwnd: usize,
+) -> XCapResult<impl Drop + Send + '_> {
+    let mut windows = active.lock()?;
+    if windows.contains(&hwnd) {
+        return Err(XCapError::new(
+            "GDI fallback is already running for this window",
+        ));
+    }
+    if windows.len() >= MAX_ACTIVE_GDI_FALLBACKS {
+        return Err(XCapError::new("Too many GDI fallbacks are already running"));
+    }
+    windows.insert(hwnd);
+    Ok(guard(hwnd, |hwnd| {
+        active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&hwnd);
+    }))
+}
 
 fn should_fallback_to_gdi_for_owned_window(hwnd: HWND, error: &windows::core::Error) -> bool {
     if error.code() != E_INVALIDARG {
@@ -429,6 +453,8 @@ fn run_with_timeout<T: Send + 'static>(
 }
 
 fn capture_owned_window_via_gdi(hwnd: HWND, timeout: Duration) -> XCapResult<RgbaImage> {
+    let raw_hwnd = hwnd.0 as usize;
+    let reservation = reserve_gdi_fallback(&ACTIVE_GDI_FALLBACKS, raw_hwnd)?;
     let mut pid = 0;
     let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if owner_tid == 0 {
@@ -476,8 +502,9 @@ fn capture_owned_window_via_gdi(hwnd: HWND, timeout: Duration) -> XCapResult<Rgb
         )));
     }
 
-    let raw_hwnd = hwnd.0 as usize;
     run_with_timeout(remaining, move || {
+        // The caller can time out while PrintWindow still owns GDI resources.
+        let _reservation = reservation;
         super::gdi::capture_window(HWND(raw_hwnd as *mut c_void))
     })
 }
@@ -648,20 +675,43 @@ mod tests {
     }
 
     #[test]
+    fn gdi_fallback_rejects_duplicate_windows_and_limits_concurrency() {
+        let active = Mutex::new(HashSet::new());
+        let mut reservations: Vec<_> = (0..MAX_ACTIVE_GDI_FALLBACKS - 1)
+            .map(|hwnd| reserve_gdi_fallback(&active, hwnd).unwrap())
+            .collect();
+
+        assert!(reserve_gdi_fallback(&active, 0).is_err());
+        reservations.push(reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS - 1).unwrap());
+        assert!(reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS).is_err());
+
+        drop(reservations.pop());
+        assert!(reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS - 1).is_ok());
+    }
+
+    #[test]
     fn owned_window_gdi_fallback_bounds_wait_time() {
+        static ACTIVE: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
         let fast = run_with_timeout(Duration::from_secs(1), || Ok(42u32));
         assert_eq!(fast.unwrap(), 42);
 
         let (release_tx, release_rx) = channel::<()>();
+        let (finished_tx, finished_rx) = channel::<()>();
+        let reservation = reserve_gdi_fallback(&ACTIVE, 1).unwrap();
         let started = Instant::now();
         let Err(error) = run_with_timeout(Duration::from_millis(25), move || {
-            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            let _ = release_rx.recv();
+            drop(reservation);
+            let _ = finished_tx.send(());
             Ok(())
         }) else {
             panic!("expected slow fallback task to time out");
         };
         let elapsed = started.elapsed();
+        assert!(reserve_gdi_fallback(&ACTIVE, 1).is_err());
         let _ = release_tx.send(());
+        finished_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(reserve_gdi_fallback(&ACTIVE, 1).is_ok());
 
         assert!(error.to_string().contains("timed out"));
         assert!(
