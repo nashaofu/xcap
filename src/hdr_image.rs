@@ -492,8 +492,13 @@ mod tests {
         let hdr = sample(2, 1, &[[1.0, 0.25, 0.0], [2.0, 1.0, 0.5]]);
         let capture = HdrCapture::from_hdr(hdr);
         let rgba = capture.rgba.as_raw();
-        for (rgba, bgra) in rgba.chunks_exact(4).zip(capture.bgra.chunks_exact(4)) {
-            assert_eq!([rgba[2], rgba[1], rgba[0], rgba[3]], bgra);
+        for (rgba, bgra) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(capture.bgra.as_chunks::<4>().0)
+        {
+            assert_eq!([rgba[2], rgba[1], rgba[0], rgba[3]], *bgra);
         }
         assert_eq!(capture.has_highlights, capture.hdr.has_highlights());
     }

@@ -240,10 +240,8 @@ fn read_frame(
         &device.d3d_device,
         &device.d3d_context,
         &source_texture,
-        x,
-        y,
-        width,
-        height,
+        (x, y),
+        (width, height),
         pool,
     )
     .map(FrameRead::Complete)

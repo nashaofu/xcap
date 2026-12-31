@@ -54,6 +54,8 @@ pub enum DynamicRange {
     Hdr,
 }
 
+type FrameBufferPoolState = (Vec<Vec<u8>>, Option<usize>);
+
 /// Thread-safe pool of reusable RGBA frame byte buffers.
 ///
 /// Callers such as scroll capture can pass a shared pool into
@@ -62,7 +64,7 @@ pub enum DynamicRange {
 /// allocations and zero-initialization on every frame.
 #[derive(Clone, Debug)]
 pub struct FrameBufferPool {
-    buffers: Arc<Mutex<(Vec<Vec<u8>>, Option<usize>)>>,
+    buffers: Arc<Mutex<FrameBufferPoolState>>,
     max_buffers: usize,
 }
 

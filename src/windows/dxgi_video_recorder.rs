@@ -248,10 +248,8 @@ fn run_sdr(
                     &d3d_device,
                     &d3d_context,
                     &source_texture,
-                    x,
-                    y,
-                    width,
-                    height,
+                    (x, y),
+                    (width, height),
                     buffer_pool,
                 )?,
                 rotation,
@@ -355,7 +353,9 @@ mod tests {
         let values = |frame: Frame| {
             frame
                 .raw
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|pixel| pixel[0])
                 .collect::<Vec<_>>()
         };
