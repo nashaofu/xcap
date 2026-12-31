@@ -28,9 +28,7 @@ use windows::{
                 DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
                 PROCESS_PER_MONITOR_DPI_AWARE,
             },
-            WindowsAndMessaging::{
-                GetClassNameW, GetDesktopWindow, GetWindowRect, GetWindowThreadProcessId,
-            },
+            WindowsAndMessaging::{GetClassNameW, GetWindowRect, GetWindowThreadProcessId},
         },
     },
     core::{HRESULT, s, w},
@@ -151,7 +149,9 @@ fn delete_bitmap_object(val: HBITMAP) {
     }
 }
 
+#[cfg(not(feature = "wgc"))]
 pub(super) fn capture_monitor(x: i32, y: i32, width: i32, height: i32) -> XCapResult<RgbaImage> {
+    use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
     unsafe {
         let hwnd = GetDesktopWindow();
         let scope_guard_hdc_desktop_window = guard(GetWindowDC(Some(hwnd)), |val| {
@@ -193,6 +193,15 @@ pub(super) fn capture_monitor(x: i32, y: i32, width: i32, height: i32) -> XCapRe
 }
 
 pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
+    capture_window_with_print_window(hwnd, true)
+}
+
+#[cfg(feature = "wgc")]
+pub(super) fn copy_window_dc(hwnd: HWND) -> XCapResult<RgbaImage> {
+    capture_window_with_print_window(hwnd, false)
+}
+
+fn capture_window_with_print_window(hwnd: HWND, try_print_window: bool) -> XCapResult<RgbaImage> {
     let mut pid = 0;
     let owner = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if owner == 0 {
@@ -200,8 +209,8 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
     }
     // PrintWindow can wait on the window's UI thread while that thread waits
     // for this capture. Use the existing DC copy path for these windows.
-    let allow_print_window =
-        pid != unsafe { GetCurrentProcessId() } || owner == unsafe { GetCurrentThreadId() };
+    let allow_print_window = try_print_window
+        && (pid != unsafe { GetCurrentProcessId() } || owner == unsafe { GetCurrentThreadId() });
     let is_dialog = unsafe {
         let mut class_name = [0u16; MAX_PATH as usize];
         let len = GetClassNameW(hwnd, &mut class_name) as usize;

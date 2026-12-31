@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ffi::c_void,
     sync::{
         LazyLock, Mutex,
         mpsc::{Receiver, RecvTimeoutError, channel},
@@ -17,7 +18,7 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::HWND,
+        Foundation::{E_INVALIDARG, HWND, LPARAM, WPARAM},
         Graphics::{
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_TEXTURE2D_DESC, ID3D11Device,
@@ -26,9 +27,16 @@ use windows::{
             Dxgi::IDXGIDevice,
             Gdi::HMONITOR,
         },
-        System::WinRT::{
-            Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
-            Graphics::Capture::IGraphicsCaptureItemInterop,
+        System::{
+            Threading::{GetCurrentProcessId, GetCurrentThreadId},
+            WinRT::{
+                Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
+                Graphics::Capture::IGraphicsCaptureItemInterop,
+            },
+        },
+        UI::WindowsAndMessaging::{
+            GW_OWNER, GetWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+            SendMessageTimeoutW, WM_NULL,
         },
     },
     core::{IInspectable, Interface, Ref, factory},
@@ -232,10 +240,8 @@ fn read_frame(
         &device.d3d_device,
         &device.d3d_context,
         &source_texture,
-        x,
-        y,
-        width,
-        height,
+        (x, y),
+        (width, height),
         pool,
     )
     .map(FrameRead::Complete)
@@ -387,6 +393,122 @@ pub(super) fn capture_monitor(
     }
 }
 
+const OWNED_WINDOW_GDI_FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+const OWNED_WINDOW_RESPONSIVENESS_TIMEOUT_MS: u32 = 500;
+const MAX_ACTIVE_GDI_FALLBACKS: usize = 4;
+static ACTIVE_GDI_FALLBACKS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
+
+fn reserve_gdi_fallback(
+    active: &Mutex<HashSet<usize>>,
+    hwnd: usize,
+) -> XCapResult<Option<impl Drop + Send + '_>> {
+    let mut windows = active.lock()?;
+    if windows.contains(&hwnd) {
+        return Err(XCapError::new(
+            "GDI fallback is already running for this window",
+        ));
+    }
+    if windows.len() >= MAX_ACTIVE_GDI_FALLBACKS {
+        return Ok(None);
+    }
+    windows.insert(hwnd);
+    Ok(Some(guard(hwnd, |hwnd| {
+        active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&hwnd);
+    })))
+}
+
+fn should_fallback_to_gdi_for_owned_window(hwnd: HWND, error: &windows::core::Error) -> bool {
+    if error.code() != E_INVALIDARG {
+        return false;
+    }
+    unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
+}
+
+fn run_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    task: impl FnOnce() -> XCapResult<T> + Send + 'static,
+) -> XCapResult<T> {
+    let (sender, receiver) = channel();
+    std::thread::Builder::new()
+        .name("xcap-gdi-fallback".to_string())
+        .spawn(move || {
+            let _ = sender.send(task());
+        })
+        .map_err(|error| XCapError::new(format!("Failed to spawn GDI fallback thread: {error}")))?;
+
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(XCapError::new(format!(
+            "GDI PrintWindow fallback for owned window timed out after {timeout:?}"
+        ))),
+        Err(RecvTimeoutError::Disconnected) => Err(XCapError::new(
+            "GDI PrintWindow fallback thread disconnected before returning an image",
+        )),
+    }
+}
+
+fn capture_owned_window_via_gdi(hwnd: HWND, timeout: Duration) -> XCapResult<RgbaImage> {
+    let mut pid = 0;
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if owner_tid == 0 {
+        return Err(windows::core::Error::from_thread().into());
+    }
+
+    if pid == unsafe { GetCurrentProcessId() } {
+        if owner_tid == unsafe { GetCurrentThreadId() } {
+            return super::gdi::capture_window(hwnd);
+        }
+        return super::gdi::copy_window_dc(hwnd);
+    }
+
+    let raw_hwnd = hwnd.0 as usize;
+    let Some(reservation) = reserve_gdi_fallback(&ACTIVE_GDI_FALLBACKS, raw_hwnd)? else {
+        // A stalled PrintWindow can hold its slot indefinitely. Use the window
+        // DC when no slot is available so unrelated windows can still be captured.
+        return super::gdi::copy_window_dc(hwnd);
+    };
+
+    let start = Instant::now();
+    // Fast-fail if the remote UI thread is hung or waiting on the caller
+    // without spawning a blocked worker thread.
+    let probe_timeout_ms = timeout
+        .as_millis()
+        .min(u128::from(OWNED_WINDOW_RESPONSIVENESS_TIMEOUT_MS)) as u32;
+    let mut response = 0usize;
+    let responded = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            probe_timeout_ms,
+            Some(&mut response),
+        )
+    };
+    if responded.0 == 0 {
+        return Err(XCapError::new(
+            "Target owned window did not respond before GDI PrintWindow fallback",
+        ));
+    }
+
+    let remaining = timeout.saturating_sub(start.elapsed());
+    if remaining.is_zero() {
+        return Err(XCapError::new(format!(
+            "GDI PrintWindow fallback for owned window timed out after {timeout:?}"
+        )));
+    }
+
+    run_with_timeout(remaining, move || {
+        // The caller can time out while PrintWindow still owns GDI resources.
+        let _reservation = reservation;
+        super::gdi::capture_window(HWND(raw_hwnd as *mut c_void))
+    })
+}
+
 pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let mut window_items = WINDOW_GRAPHICS_CAPTURE_ITEM.lock()?;
@@ -394,7 +516,18 @@ pub(super) fn capture_window(hwnd: HWND) -> XCapResult<RgbaImage> {
     if let Some(item) = window_items.get(&key) {
         wgc_capture(item, None)
     } else {
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
+        let item: GraphicsCaptureItem = match unsafe { interop.CreateForWindow(hwnd) } {
+            Ok(item) => item,
+            Err(error) if should_fallback_to_gdi_for_owned_window(hwnd, &error) => {
+                drop(window_items);
+                log::debug!(
+                    "WGC CreateForWindow returned E_INVALIDARG for owned window {:?}; falling back to GDI PrintWindow",
+                    hwnd
+                );
+                return capture_owned_window_via_gdi(hwnd, OWNED_WINDOW_GDI_FALLBACK_TIMEOUT);
+            }
+            Err(error) => return Err(error.into()),
+        };
         window_items.insert(key, item.clone());
         wgc_capture(&item, None)
     }
@@ -463,5 +596,135 @@ mod tests {
         };
         assert!(error.to_string().contains("within 3 seconds"));
         assert!(error.to_string().ends_with("failed frame"));
+    }
+
+    #[test]
+    fn owned_window_gdi_fallback_requires_e_invalidarg_and_valid_owner() {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+            },
+            core::w,
+        };
+
+        let access_denied =
+            windows::core::Error::from_hresult(windows::core::HRESULT(0x80070005u32 as i32));
+        let invalid_arg = windows::core::Error::from_hresult(E_INVALIDARG);
+
+        assert!(!should_fallback_to_gdi_for_owned_window(
+            HWND(std::ptr::null_mut()),
+            &access_denied
+        ));
+        assert!(!should_fallback_to_gdi_for_owned_window(
+            HWND(std::ptr::null_mut()),
+            &invalid_arg
+        ));
+
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("xcap-test-owner"),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("failed to create hidden owner window");
+        let _owner_guard = guard(owner, |hwnd| {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        });
+
+        let owned = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("xcap-test-owned"),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                Some(owner),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("failed to create hidden owned window");
+        let _owned_guard = guard(owned, |hwnd| {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        });
+
+        assert_eq!(unsafe { GetWindow(owned, GW_OWNER) }.ok(), Some(owner));
+        assert!(should_fallback_to_gdi_for_owned_window(owned, &invalid_arg));
+        assert!(!should_fallback_to_gdi_for_owned_window(
+            owned,
+            &access_denied
+        ));
+        assert!(!should_fallback_to_gdi_for_owned_window(
+            owner,
+            &invalid_arg
+        ));
+    }
+
+    #[test]
+    fn gdi_fallback_rejects_duplicate_windows_and_limits_concurrency() {
+        let active = Mutex::new(HashSet::new());
+        let mut reservations: Vec<_> = (0..MAX_ACTIVE_GDI_FALLBACKS - 1)
+            .map(|hwnd| reserve_gdi_fallback(&active, hwnd).unwrap())
+            .collect();
+
+        assert!(reserve_gdi_fallback(&active, 0).is_err());
+        reservations.push(reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS - 1).unwrap());
+        assert!(
+            reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS)
+                .unwrap()
+                .is_none()
+        );
+
+        drop(reservations.pop());
+        assert!(
+            reserve_gdi_fallback(&active, MAX_ACTIVE_GDI_FALLBACKS - 1)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn owned_window_gdi_fallback_bounds_wait_time() {
+        static ACTIVE: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
+        let fast = run_with_timeout(Duration::from_secs(1), || Ok(42u32));
+        assert_eq!(fast.unwrap(), 42);
+
+        let (release_tx, release_rx) = channel::<()>();
+        let (finished_tx, finished_rx) = channel::<()>();
+        let reservation = reserve_gdi_fallback(&ACTIVE, 1).unwrap().unwrap();
+        let started = Instant::now();
+        let Err(error) = run_with_timeout(Duration::from_millis(25), move || {
+            let _ = release_rx.recv();
+            drop(reservation);
+            let _ = finished_tx.send(());
+            Ok(())
+        }) else {
+            panic!("expected slow fallback task to time out");
+        };
+        let elapsed = started.elapsed();
+        assert!(reserve_gdi_fallback(&ACTIVE, 1).is_err());
+        let _ = release_tx.send(());
+        finished_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(reserve_gdi_fallback(&ACTIVE, 1).unwrap().is_some());
+
+        assert!(error.to_string().contains("timed out"));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "fallback wait was not bounded: {elapsed:?}"
+        );
     }
 }

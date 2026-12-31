@@ -291,10 +291,8 @@ pub(super) fn texture_to_frame(
     d3d_device: &ID3D11Device,
     d3d_context: &ID3D11DeviceContext,
     source_texture: &ID3D11Texture2D,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
+    (x, y): (u32, u32),
+    (width, height): (u32, u32),
     pool: Option<&crate::FrameBufferPool>,
 ) -> XCapResult<Frame> {
     unsafe {
