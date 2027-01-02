@@ -18,6 +18,27 @@ fn color_component(pixel: u32, mask: u32) -> u8 {
     ((value * 255 + max / 2) / max) as u8
 }
 
+/// Shifts of the red, green and blue channels when each is exactly 8 bits wide.
+/// Such channels need no scaling, so the division in `color_component` can be skipped.
+fn byte_channel_shifts(masks: [u32; 3]) -> Option<[u32; 3]> {
+    masks
+        .iter()
+        .all(|&mask| mask != 0 && mask >> mask.trailing_zeros() == 0xff)
+        .then(|| masks.map(u32::trailing_zeros))
+}
+
+fn append_byte_channel_row(rgba: &mut Vec<u8>, row: &[u8], shifts: [u32; 3]) {
+    let start = rgba.len();
+    rgba.resize(start + row.len(), 255);
+    let (outputs, _) = rgba[start..].as_chunks_mut::<4>();
+    let (inputs, _) = row.as_chunks::<4>();
+    for (output, input) in outputs.iter_mut().zip(inputs) {
+        let pixel = u32::from_le_bytes(*input);
+        let [r, g, b] = shifts.map(|shift| (pixel >> shift) as u8);
+        *output = [r, g, b, 255];
+    }
+}
+
 pub fn x11_capture(
     window: Window,
     x: i32,
@@ -115,8 +136,19 @@ pub(super) fn capture_on(
         .ok_or_else(|| XCapError::new("X11 image size overflow"))?;
     let mut rgba = Vec::new();
     rgba.try_reserve_exact(rgba_len).map_err(XCapError::new)?;
+    let byte_shifts =
+        if palette.is_none() && bytes_per_pixel == 4 && bit_order == ImageOrder::LsbFirst {
+            byte_channel_shifts(masks)
+        } else {
+            None
+        };
     for row in bytes[..length].chunks_exact(stride) {
-        for bytes in row[..width as usize * bytes_per_pixel].chunks_exact(bytes_per_pixel) {
+        let row = &row[..width as usize * bytes_per_pixel];
+        if let Some(shifts) = byte_shifts {
+            append_byte_channel_row(&mut rgba, row, shifts);
+            continue;
+        }
+        for bytes in row.chunks_exact(bytes_per_pixel) {
             if let Some(colors) = &palette {
                 let [r, g, b] = *colors
                     .get(usize::from(bytes[0]))
@@ -178,6 +210,45 @@ fn physical_axis(
         return Err(invalid());
     }
     Ok((left as i32, right - left))
+}
+
+#[test]
+fn byte_channels_match_the_scaled_conversion() {
+    let pixels = [0, 0x0012_3456, 0x80ff_7f01, 0xfedc_ba98, u32::MAX];
+    let row: Vec<_> = pixels
+        .iter()
+        .flat_map(|pixel| pixel.to_le_bytes())
+        .collect();
+    for masks in [
+        [0x00ff_0000, 0x0000_ff00, 0x0000_00ff],
+        [0x0000_00ff, 0x0000_ff00, 0x00ff_0000],
+        [0xff00_0000, 0x00ff_0000, 0x0000_ff00],
+    ] {
+        let expected: Vec<_> = pixels
+            .iter()
+            .flat_map(|&pixel| {
+                let [r, g, b] = masks.map(|mask| color_component(pixel, mask));
+                [r, g, b, 255]
+            })
+            .collect();
+        // An earlier row must stay as it is.
+        let mut rgba = vec![1, 2, 3, 4];
+        append_byte_channel_row(&mut rgba, &row, byte_channel_shifts(masks).unwrap());
+        assert_eq!(rgba[..4], [1, 2, 3, 4]);
+        assert_eq!(rgba[4..], expected);
+    }
+}
+
+#[test]
+fn other_channel_widths_keep_the_scaled_conversion() {
+    // 30-bit colour, RGB565 and a missing channel.
+    for masks in [
+        [0x3ff0_0000, 0x000f_fc00, 0x0000_03ff],
+        [0xf800, 0x07e0, 0x001f],
+        [0x00ff_0000, 0x0000_ff00, 0],
+    ] {
+        assert_eq!(byte_channel_shifts(masks), None);
+    }
 }
 
 #[test]
