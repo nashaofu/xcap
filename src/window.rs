@@ -25,6 +25,11 @@ impl Window {
     /// capture is unavailable. The KWin backend enumerates both native Wayland
     /// and XWayland windows. XCap can also use the `xcap@nashaofu` GNOME Shell
     /// extension or enumerate XWayland windows through X11.
+    /// The foreign toplevel protocols report no position or size. With them,
+    /// XCap lists XWayland windows through X11 instead, after the other
+    /// windows and in X11 stacking order. The two lists are matched by app name
+    /// and title. Connecting to the X server can start XWayland.
+    ///
     /// Native Wayland window properties are snapshots. Call this method again
     /// to refresh them. Properties unavailable through the protocol, including
     /// z order, return [`crate::XCapError::NotSupported`].
